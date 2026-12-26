@@ -31,6 +31,12 @@ public enum Outcome
     Ok,
     /// <summary>The network or the server failed; try the same entry again later.</summary>
     Retry,
+    /// <summary>This frame's folder cannot be reached; the others may go first.</summary>
+    FolderGone,
+    /// <summary>This frame's file cannot be read just now (locked, no access); the others may go first.</summary>
+    FileBusy,
+    /// <summary>No answer within the time limit: a slow line, or this frame alone.</summary>
+    TimedOut,
     /// <summary>The server will never take this (not a FITS frame); skip it.</summary>
     Drop,
     /// <summary>Nothing will go through until a person acts (quota full).</summary>
@@ -167,11 +173,21 @@ public sealed class BortleClient
         string sequenceId, string path, string? target, CancellationToken ct)
     {
         FileStream stream;
+        long length;
         try
         {
             stream = new FileStream(
                 path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
                 bufferSize: 1 << 20, useAsync: true);
+            try
+            {
+                length = stream.Length;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
         }
         catch (FileNotFoundException)
         {
@@ -179,15 +195,15 @@ public sealed class BortleClient
         }
         catch (DirectoryNotFoundException e)
         {
-            return new(Outcome.Retry, null, e.Message); // a share that dropped out
+            return new(Outcome.FolderGone, null, e.Message); // a share that dropped out
         }
         catch (UnauthorizedAccessException e)
         {
-            return new(Outcome.Retry, null, e.Message);
+            return new(Outcome.FileBusy, null, e.Message);
         }
         catch (IOException e)
         {
-            return new(Outcome.Retry, null, e.Message); // still being written, or locked
+            return new(Outcome.FileBusy, null, e.Message); // still being written, or locked
         }
         using (stream)
         {
@@ -195,7 +211,7 @@ public sealed class BortleClient
             var query = string.IsNullOrWhiteSpace(target) ? "" : $"?target={Uri.EscapeDataString(target)}";
             var content = new StreamContent(stream, 1 << 20);
             content.Headers.ContentType = new MediaTypeHeaderValue("application/fits");
-            content.Headers.ContentLength = stream.Length;
+            content.Headers.ContentLength = length;
             return await SendAsync<FrameResult>(
                 HttpMethod.Put,
                 $"capture/sequences/{Uri.EscapeDataString(sequenceId)}/frames/{Uri.EscapeDataString(name)}{query}",
@@ -243,7 +259,11 @@ public sealed class BortleClient
         {
             throw;
         }
-        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException)
+        catch (OperationCanceledException e)
+        {
+            return new(Outcome.TimedOut, default, e.Message);
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException)
         {
             return new(Outcome.Retry, default, e.Message);
         }

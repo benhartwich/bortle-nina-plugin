@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **One stuck frame no longer blocks the queue** (#8). A frame whose folder is
+  unreachable, whose file is locked or whose upload never finishes steps aside
+  after a few tries; the others go on, and it is tried again later. The status
+  line says why. A sequence's end does not wait for such a frame: the server
+  takes it late and develops the project again. Server and network failures
+  still stop the whole queue, in order.
+
 ## 0.1.2.0
 
 Rebuilt after the N.I.N.A. plugin manifest review (isbeorn/nina.plugin.manifests#795)

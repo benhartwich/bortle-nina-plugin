@@ -249,8 +249,9 @@ public sealed class FrameQueue : IDisposable
     /// The oldest entry, or null when there is nothing to send. An entry that
     /// cannot be READ just now (locked by a scanner or a backup) throws, so
     /// the caller retries; only an entry whose CONTENT is damaged is set aside.
+    /// Entries <paramref name="skip"/> says true to are passed over and stay.
     /// </summary>
-    public QueueEntry? Peek()
+    public QueueEntry? Peek(Func<QueueEntry, bool>? skip = null)
     {
         string? damaged = null;
         QueueEntry? found = null;
@@ -271,7 +272,9 @@ public sealed class FrameQueue : IDisposable
                 {
                     var entry = JsonSerializer.Deserialize<QueueEntry>(text) ?? throw new JsonException("empty entry");
                     // the file name is the entry's identity, whatever is inside
-                    found = entry with { Id = System.IO.Path.GetFileNameWithoutExtension(file) };
+                    entry = entry with { Id = System.IO.Path.GetFileNameWithoutExtension(file) };
+                    if (skip is not null && skip(entry)) continue;
+                    found = entry;
                     break;
                 }
                 catch (JsonException)

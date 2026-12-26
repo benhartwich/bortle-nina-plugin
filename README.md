@@ -48,11 +48,17 @@ N.I.N.A.
    - **Network or server down:** the frame stays at the head of the queue and
      is retried after 10 s, then doubling up to 5 min. The queue survives
      N.I.N.A. and the PC restarting.
+   - **One frame that cannot be sent** (its folder is unreachable, the file is
+     locked): after three tries it steps aside and the others go on. It is
+     tried again every few minutes; a folder unreachable for 7 days is given
+     up. An upload that hits the 15 min limit steps aside at once; if the next
+     one does too, it is the line, and the queue pauses between tries.
    - **Wrong key or quota full:** the plugin pauses and says so on its settings
      page.
    - **Frame the server refuses** (not a FITS file): it is skipped and logged.
 4. **The sequence ends.** The end is written to the queue at once and goes
-   out after every frame before it. Bortle waits a few minutes for images
+   out after every frame before it, except those that stepped aside: they follow
+   later, and Bortle then develops the project again. Bortle waits a few minutes for images
    N.I.N.A. is still saving, then develops all nights of each target together.
 
 ### Livestream

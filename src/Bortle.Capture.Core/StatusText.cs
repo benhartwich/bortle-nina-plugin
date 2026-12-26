@@ -34,6 +34,11 @@ public static class StatusText
                 "Serveradresse leitet um – die Adresse mit https:// eintragen. Neuer Versuch in 30 s.",
             _ => s.Message,
         };
+        if (!string.IsNullOrEmpty(s.Aside))
+        {
+            var aside = $"Zurückgestellt, wird weiter versucht: {s.Aside}";
+            detail = string.IsNullOrEmpty(detail) ? aside : $"{detail}\n{aside}";
+        }
         if (s.Legacy > 0)
         {
             var legacy = $"{s.Legacy} Einträge einer älteren Plugin-Version werden nicht übertragen "

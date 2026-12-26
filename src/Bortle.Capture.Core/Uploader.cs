@@ -43,14 +43,19 @@ public sealed record UploaderStatus(
     string? SessionId,
     UploadProblem Problem = UploadProblem.None,
     int Elsewhere = 0,
-    int Legacy = 0);
+    int Legacy = 0,
+    string? Aside = null);
 
 /// <summary>
 /// Sends the queues to Bortle, one entry after the other, in a background task.
 ///
-/// It never blocks NINA: the event handlers only enqueue. A failure leaves the
-/// entry at the head and waits — 10 s, doubling up to 5 min — so a night with
-/// the server down loses nothing and the frames follow when it is back. A
+/// It never blocks NINA: the event handlers only enqueue. A server or network
+/// failure leaves the entry at the head and waits — 10 s, doubling up to 5 min
+/// — so a night with the server down loses nothing and the frames follow when
+/// it is back. A frame that fails on its own (its folder is not reachable, its
+/// file locked, its upload never done) steps aside and is tried again later,
+/// while the others go on (<see cref="Holds"/>). Its sequence's end does not
+/// wait for it: the server takes a late frame and develops again. A
 /// refusal a person has to fix (wrong key, quota) pauses until the settings
 /// change or a connection test succeeds. Frames the server will never take
 /// are skipped and logged.
@@ -113,6 +118,10 @@ public sealed class Uploader : IDisposable
     private bool _disposed;
     private Task? _loop;
     private TimeSpan _retry = FirstRetry;
+    private readonly Holds _holds = new();
+    private volatile bool _retryAll;
+    private string? _aside;
+    private string? _loggedAside;
     private UploaderStatus _status;
     private (FrameQueue Pending, FrameQueue? Destination)? _view;
     private string? _lastSession;
@@ -193,6 +202,7 @@ public sealed class Uploader : IDisposable
     public void ConnectionConfirmed()
     {
         _retry = FirstRetry;
+        _retryAll = true;
         if (_status.Problem is UploadProblem.KeyMissing or UploadProblem.KeyRejected)
         {
             Publish(UploaderState.Idle, null);
@@ -542,6 +552,12 @@ public sealed class Uploader : IDisposable
     /// </summary>
     internal async Task<TimeSpan?> StepAsync(CancellationToken ct)
     {
+        _aside = null;
+        if (_retryAll)
+        {
+            _retryAll = false;
+            _holds.Clear();
+        }
         var context = _context();
         var pending = _store.Pending(context.ProfileId);
         var destination = context.Settings.IsComplete
@@ -581,15 +597,22 @@ public sealed class Uploader : IDisposable
 
         FrameQueue queue;
         QueueEntry? entry;
+        TimeSpan? due;
         try
         {
-            (queue, entry) = Next(destination, usePending ? pending : null);
+            (queue, entry, due) = NextDue(destination, usePending ? pending : null);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // an entry locked for a moment (a virus scanner, a backup): try again
             Publish(UploaderState.Retrying, e.Message);
             return Backoff();
+        }
+        if (entry is null && due is { } left)
+        {
+            // only frames that stepped aside are left
+            Publish(UploaderState.Retrying, null);
+            return left;
         }
         if (entry is null)
         {
@@ -602,6 +625,7 @@ public sealed class Uploader : IDisposable
         {
             case Outcome.Ok:
                 queue.Remove(entry);
+                _holds.Sent(entry);
                 if (!destination.Accepted) destination.MarkAccepted();
                 _retry = FirstRetry;
                 _status = _status with { LastSent = _clock() };
@@ -610,6 +634,7 @@ public sealed class Uploader : IDisposable
             case Outcome.Drop:
                 _log.Error($"Bortle upload: skipped {Describe(entry)}: {message}");
                 queue.Remove(entry);
+                _holds.Forget(entry);
                 Publish(UploaderState.Sending, $"skipped {Describe(entry)}: {message}");
                 return null;
             case Outcome.KeyMissing:
@@ -626,6 +651,14 @@ public sealed class Uploader : IDisposable
             case Outcome.Pause:
                 Publish(UploaderState.Paused, message, UploadProblem.Quota);
                 return PauseFor;
+            case Outcome.FolderGone:
+                return StepAside(entry, message, _holds.FolderFailed(entry, message, _clock()));
+            case Outcome.FileBusy:
+                return StepAside(entry, message, _holds.FileFailed(entry, message, _clock()));
+            case Outcome.TimedOut when entry.Kind == EntryKind.Frame:
+                if (!_holds.Stalled(entry, message, _clock())) return StepAside(entry, message, null);
+                Publish(UploaderState.Retrying, message); // two in a row: the line
+                return Backoff();
             default:
                 Publish(UploaderState.Retrying, message);
                 return Backoff();
@@ -645,6 +678,46 @@ public sealed class Uploader : IDisposable
         if (moved > 0) _log.Info($"Bortle: {moved} entries wait for a working key or address");
     }
 
+    /// <summary>
+    /// A frame failed on its own. It keeps its place for <paramref name="wait"/>;
+    /// without one it stepped aside and the next entry goes at once.
+    /// </summary>
+    private TimeSpan? StepAside(QueueEntry entry, string? message, TimeSpan? wait)
+    {
+        if (wait is null && message != _loggedAside)
+        {
+            _loggedAside = message; // once, not on every further try
+            _log.Info($"Bortle upload: {Describe(entry)} waits, the others go on: {message}");
+        }
+        Publish(UploaderState.Retrying, message);
+        return wait;
+    }
+
+    /// <summary>
+    /// The earliest entry that may be tried now. Without one, and with frames
+    /// that stepped aside still waiting, how long until the first of them.
+    /// </summary>
+    private (FrameQueue, QueueEntry?, TimeSpan?) NextDue(FrameQueue destination, FrameQueue? pending)
+    {
+        var now = _clock();
+        TimeSpan? due = null;
+        foreach (var idle in new[] { false, true })
+        {
+            due = null;
+            bool Skip(QueueEntry e)
+            {
+                if (_holds.Holding(e, now, idle) is not { } held) return false;
+                if (due is null || held.Left < due) due = held.Left;
+                _aside ??= held.Reason;
+                return true;
+            }
+            var (queue, entry) = Next(destination, pending, Skip);
+            if (entry is not null) return (queue, entry, null);
+            if (due is null) break; // nothing there at all
+        }
+        return (destination, null, due);
+    }
+
     private TimeSpan Backoff()
     {
         var wait = _retry;
@@ -653,10 +726,11 @@ public sealed class Uploader : IDisposable
     }
 
     /// <summary>The earliest captured entry of the two queues.</summary>
-    private static (FrameQueue, QueueEntry?) Next(FrameQueue destination, FrameQueue? pending)
+    private static (FrameQueue, QueueEntry?) Next(
+        FrameQueue destination, FrameQueue? pending, Func<QueueEntry, bool> skip)
     {
-        var fromDestination = destination.Peek();
-        var fromPending = pending?.Peek();
+        var fromDestination = destination.Peek(skip);
+        var fromPending = pending?.Peek(skip);
         if (fromPending is null) return (destination, fromDestination);
         if (fromDestination is null) return (pending!, fromPending);
         // entry ids begin with the capture time, then a counter
@@ -700,7 +774,7 @@ public sealed class Uploader : IDisposable
                     {
                         return (Outcome.Drop, $"its folder has been unreachable for {UnreachableGiveUp.TotalDays:0} days");
                     }
-                    return (Outcome.Retry, $"folder not reachable: {folder}");
+                    return (Outcome.FolderGone, $"folder not reachable: {folder}");
                 }
                 var sent = await client.PutFrameAsync(session ?? NewSession(), entry.Path, entry.Target, ct)
                     .ConfigureAwait(false);
@@ -748,6 +822,7 @@ public sealed class Uploader : IDisposable
             Problem = problem,
             Elsewhere = view is { } w ? _store.CountExcept(w.Pending, w.Destination) : 0,
             Legacy = _store.LegacyCount,
+            Aside = _aside,
         };
         StatusChanged?.Invoke();
     }
