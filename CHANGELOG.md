@@ -1,16 +1,33 @@
 # Changelog
 
-## Unreleased
+## 0.1.3.0
 
-- **One stuck frame no longer blocks the queue** (#8). A frame whose folder is
-  unreachable, whose file is locked or whose upload never finishes steps aside
-  after a few tries; the others go on, and it is tried again later. The status
-  line says why. A sequence's end does not wait for such a frame: the server
-  takes it late and develops the project again. Server and network failures
-  still stop the whole queue.
-- **Nor does a frame the server always fails on** (#15), for example with a 504
+One frame that cannot be sent no longer holds up the night. The format of the
+queue on disk is unchanged; a backlog of 0.1.2.0 is sent as usual.
+
+- **A stuck frame steps aside** (#8). When its folder is unreachable, its file
+  is locked or breaks off while it is read, or its upload never finishes, the
+  others go on and it is tried again later. New frames go first. The status
+  line says why a frame waits.
+- **So does a frame the server always fails on** (#15), for example with a 504
   from a proxy: after three failures the plugin tries other frames, and only
-  when one of them arrives does the first step aside.
+  when one of them arrives does the first step aside. When none arrives, it is
+  the server, and everything waits as before.
+- **A sequence's end does not wait for a single stuck frame.** The server takes
+  it late and develops the project again. When nothing gets through at all,
+  the end stays behind its frames, for at most 6 h.
+- **An old frame is not given up at the first look.** After a week with the PC
+  off, frames on a NAS that was still starting were dropped. Now a frame older
+  than 7 days is given up only after its folder stayed unreachable for about a
+  day of one N.I.N.A. run.
+- "Finish Bortle session" no longer counts as done when the key is refused
+  while it waits.
+- Uploads switched on mid-sequence send that sequence's start before its first
+  frame.
+
+**Self-hosted Bortle:** update the server to a version from 2026-12-26 or
+later. An older one can file a flat that arrives after its sequence has closed
+with another night's target. bortle.eu is up to date.
 
 ## 0.1.2.0
 
