@@ -28,14 +28,18 @@ checksum is that zip's. Then check that:
 
 1. Fork `isbeorn/nina.plugin.manifests`.
 2. Take `Bortle.NinaPlugin.<version>.manifest.json` from the GitHub release.
-   Do not regenerate it. For a 0.x release add `"Channel": "Beta"` as the last
+   Do not regenerate it. For the beta channel add `"Channel": "Beta"` as the last
    property (the checksum is the zip's, so this changes nothing else).
 3. Put it at `manifests/b/Bortle/3.2.0.9001/<version>/manifest.json`. The
    middle folder is the minimum N.I.N.A. version.
 4. Validate it: `npm install && node validate-latest-manifest.js` in the fork.
 5. Open the pull request with the text below.
 
-A 0.x release goes to N.I.N.A.'s beta channel ("Releasing a Manifest as a
+0.1.2.0 was merged without the `Channel` property and is in the normal channel.
+An update sent to the beta channel does not reach its users, so decide the
+channel for each release.
+
+A release with `"Channel": "Beta"` goes to N.I.N.A.'s beta channel ("Releasing a Manifest as a
 Beta Version" in the manifest repository): users opt in by adding
 `https://nighttime-imaging.eu/wp-json/nina/v1/beta` under Options → General →
 Plugin Repositories.
@@ -52,8 +56,9 @@ fail a sequence.
 
 Who can use it: the hosted service at bortle.eu is in private beta, and
 access is requested on https://bortle.eu ("Zugang beantragen"); each request
-is answered by hand. Bortle is also open source (AGPL-3.0) and can be
-self-hosted; the plugin works against any Bortle install. Submitted to the beta channel while it is 0.x.
+is answered by hand. Bortle is also open source (AGPL-3.0, source at
+https://bortle.eu/bortle.tar.gz) and can be self-hosted; the plugin works
+against any Bortle install.
 
 Source: https://github.com/benhartwich/bortle-nina-plugin (AGPL-3.0)
 Release: https://github.com/benhartwich/bortle-nina-plugin/releases/tag/<version>
