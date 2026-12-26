@@ -209,14 +209,20 @@ public sealed class BortleClient
         {
             var name = System.IO.Path.GetFileName(path);
             var query = string.IsNullOrWhiteSpace(target) ? "" : $"?target={Uri.EscapeDataString(target)}";
-            var content = new StreamContent(stream, 1 << 20);
+            var file = new WatchedStream(stream);
+            var content = new StreamContent(file, 1 << 20);
             content.Headers.ContentType = new MediaTypeHeaderValue("application/fits");
             content.Headers.ContentLength = length;
-            return await SendAsync<FrameResult>(
+            var sent = await SendAsync<FrameResult>(
                 HttpMethod.Put,
                 $"capture/sequences/{Uri.EscapeDataString(sequenceId)}/frames/{Uri.EscapeDataString(name)}{query}",
                 content,
                 ct).ConfigureAwait(false);
+            // The file, not the network, broke the request off (a bad sector,
+            // a locked range, a share that dropped out halfway).
+            return sent.Outcome == Outcome.Retry && file.Failure is { } failure
+                ? new(Outcome.FileBusy, null, failure.Message)
+                : sent;
         }
     }
 

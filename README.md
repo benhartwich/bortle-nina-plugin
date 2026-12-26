@@ -52,7 +52,9 @@ N.I.N.A.
      locked): after three tries it steps aside and the others go on. It is
      tried again every few minutes; a folder unreachable for 7 days is given
      up. An upload that hits the 15 min limit steps aside at once; if the next
-     one does too, it is the line, and the queue pauses between tries.
+     one does too, it is the line: the queue pauses between tries, and starts
+     and ends wait for the frames, at most 6 h. Further tries never take more
+     than about a quarter of the time while new frames are waiting.
    - **Wrong key or quota full:** the plugin pauses and says so on its settings
      page.
    - **Frame the server refuses** (not a FITS file): it is skipped and logged.

@@ -59,6 +59,7 @@ public sealed class StuckFrameTests : IDisposable
         for (var steps = 1; steps < 2000; steps++)
         {
             var wait = await u.StepAsync(CancellationToken.None);
+            if (_now > until) return steps; // the steps themselves took the time
             if (wait is not { } w) continue;
             Assert.True(w > TimeSpan.Zero, "a wait of nothing would spin");
             if (_now + w > until)
@@ -165,9 +166,9 @@ public sealed class StuckFrameTests : IDisposable
         var c = new QueueEntry { Id = "c", Kind = EntryKind.Frame, Path = Path.Combine("y", "c.fits") };
         Assert.NotNull(holds.FileFailed(a, "locked", _now));
         Assert.NotNull(holds.FileFailed(a, "locked", _now));
-        Assert.Null(holds.Holding(a, _now, idle: false)); // still at the head
+        Assert.Null(holds.Holding(a, _now)); // still at the head
         Assert.Null(holds.FileFailed(a, "locked", _now));
-        Assert.NotNull(holds.Holding(a, _now, idle: false));
+        Assert.NotNull(holds.Holding(a, _now));
         Assert.Null(holds.FileFailed(b, "locked", _now));
         Assert.NotNull(holds.FileFailed(c, "locked", _now)); // another folder: its own tries
     }
@@ -287,5 +288,216 @@ public sealed class StuckFrameTests : IDisposable
         _now -= TimeSpan.FromHours(5);
         Assert.Null(await u.StepAsync(CancellationToken.None));
         Assert.Equal(0, u.Waiting);
+    }
+
+    // --- from the independent review before the merge --------------------------------
+
+    /// <summary>An upload that runs into the limit costs its 15 minutes.</summary>
+    private void Stall(Func<string, bool> which) => _server.TimesOut = p =>
+    {
+        if (!which(p)) return false;
+        _now += TimeSpan.FromMinutes(15);
+        return true;
+    };
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(20)]
+    public async Task Many_uploads_that_never_finish_do_not_starve_a_new_frame(int stuck)
+    {
+        var u = Make();
+        for (var i = 0; i < stuck; i++) u.FrameSaved(Frame($"big{i}.fits"), null);
+        Stall(p => p.Contains("/big"));
+        await Run(u, TimeSpan.FromDays(1));
+        // now their retries are in full swing: a new frame waits for one of them at most
+        for (var i = 0; i < 10; i++)
+        {
+            var from = _now;
+            u.FrameSaved(Frame($"new{i}.fits"), null);
+            for (var steps = 0; Sent($"new{i}.fits") == 0; steps++)
+            {
+                Assert.True(steps < 20, $"new frame {i} not sent, {_now - from} later: {u.Status}");
+                var wait = await u.StepAsync(CancellationToken.None);
+                _now += wait ?? TimeSpan.Zero; // after the step: it moves the clock itself
+            }
+            Assert.True(_now - from <= TimeSpan.FromMinutes(21), $"new frame {i} waited {_now - from}");
+        }
+    }
+
+    [Fact]
+    public async Task A_clock_that_keeps_jumping_back_does_not_starve_a_new_frame()
+    {
+        var u = Make();
+        for (var i = 0; i < 5; i++) u.FrameSaved(Frame($"big{i}.fits"), null);
+        Stall(p => p.Contains("/big"));
+        await Run(u, TimeSpan.FromHours(6));
+        u.FrameSaved(Frame("new.fits"), null);
+        for (var i = 0; i < 3 && Sent("new.fits") == 0; i++)
+        {
+            await u.StepAsync(CancellationToken.None);
+            _now -= TimeSpan.FromHours(1);
+        }
+        Assert.Equal(1, Sent("new.fits"));
+    }
+
+    [Fact]
+    public async Task Many_dead_folders_that_answer_slowly_do_not_starve_local_frames()
+    {
+        var u = Make();
+        u.FolderReachable = folder =>
+        {
+            if (Directory.Exists(folder)) return true;
+            _now += TimeSpan.FromSeconds(45);
+            return false;
+        };
+        for (var i = 0; i < 14; i++)
+        {
+            u.FrameSaved(Frame("n.fits", $"nas{i}"), null);
+            Offline($"nas{i}");
+        }
+        for (var i = 0; i < 50; i++) u.FrameSaved(Frame($"local{i}.fits"), null);
+        await Run(u, TimeSpan.FromMinutes(30));
+        Assert.Equal(50, Sent("local"));
+    }
+
+    [Fact]
+    public async Task One_bad_upload_does_not_take_the_night()
+    {
+        var u = Make();
+        u.FrameSaved(Frame("bad.fits"), null);
+        Stall(p => p.Contains("/bad"));
+        var next = _now;
+        var end = _now + TimeSpan.FromHours(10);
+        var saved = 0;
+        while (_now < end)
+        {
+            for (; next <= _now; next += TimeSpan.FromMinutes(5)) u.FrameSaved(Frame($"good{saved++}.fits"), null);
+            if (await u.StepAsync(CancellationToken.None) is { } w) _now = _now + w < next ? _now + w : next;
+        }
+        Assert.InRange(Sent("bad.fits"), 2, 8);
+        Assert.InRange(Sent("good"), saved - 4, saved);
+    }
+
+    [Fact]
+    public async Task After_a_line_outage_the_end_still_follows_its_frames()
+    {
+        var u = Make();
+        u.SequenceStarted("seq");
+        await u.StepAsync(CancellationToken.None);
+        for (var i = 0; i < 6; i++) u.FrameSaved(Frame($"{i}.fits"), null);
+        u.SequenceFinished();
+        Stall(_ => true);
+        await Run(u, TimeSpan.FromHours(4));
+        Assert.DoesNotContain(_server.Wire, c => c.EndsWith("/end"));
+        _server.TimesOut = _ => false;
+        await Run(u, TimeSpan.FromMinutes(20));
+        Assert.Equal(0, u.Waiting);
+        Assert.EndsWith("/end", _server.Wire[^1]);
+    }
+
+    [Fact]
+    public async Task Two_bad_uploads_do_not_hold_back_the_end_for_long()
+    {
+        var u = Make();
+        u.SequenceStarted("seq");
+        u.FrameSaved(Frame("bad1.fits"), null);
+        u.FrameSaved(Frame("bad2.fits"), null);
+        u.FrameSaved(Frame("good.fits"), null);
+        u.SequenceFinished();
+        Stall(p => p.Contains("/bad"));
+        await Run(u, TimeSpan.FromHours(3));
+        Assert.Contains(_server.Wire, c => c.EndsWith("/end"));
+        Assert.Equal(2, u.Waiting);
+    }
+
+    [Fact]
+    public async Task An_end_waits_for_a_dead_line_no_longer_than_the_server_does()
+    {
+        var u = Make();
+        u.SequenceStarted("seq");
+        u.FrameSaved(Frame("bad1.fits"), null);
+        u.FrameSaved(Frame("bad2.fits"), null);
+        u.SequenceFinished();
+        Stall(p => p.Contains("/bad"));
+        await Run(u, Holds.MaxLineHold + TimeSpan.FromHours(2));
+        Assert.Contains(_server.Wire, c => c.EndsWith("/end"));
+    }
+
+    [Fact]
+    public async Task An_old_frame_is_not_given_up_at_the_first_look_after_a_long_pause()
+    {
+        var first = Make();
+        first.FrameSaved(Frame("1.fits", "nas"), null);
+        first.Dispose();
+        _now += TimeSpan.FromDays(8); // the PC was off, and the NAS starts slower than N.I.N.A.
+        Offline("nas");
+        var again = Make();
+        await Run(again, TimeSpan.FromMinutes(20));
+        Assert.Equal(1, again.Waiting);
+        Online("nas");
+        await Run(again, TimeSpan.FromMinutes(10));
+        Assert.Equal(1, Sent("1.fits"));
+    }
+
+    [Fact]
+    public async Task A_file_that_breaks_off_while_it_is_read_lets_the_others_pass()
+    {
+        if (!OperatingSystem.IsLinux()) return; // the one file at hand whose reading fails
+        var u = Make();
+        u.FrameSaved("/proc/self/mem", null);
+        u.FrameSaved(Frame("next.fits"), null);
+        await Run(u, TimeSpan.FromMinutes(5));
+        Assert.Equal(1, Sent("next.fits"));
+        Assert.Equal(1, u.Waiting);
+    }
+
+    [Fact]
+    public async Task Uploads_switched_on_mid_sequence_open_it_before_a_stuck_first_frame()
+    {
+        var u = Make();
+        u.SequenceStarted("seq", queue: false);
+        u.FrameSaved(Frame("1.fits", "nas"), null);
+        u.FrameSaved(Frame("2.fits", "nas"), null);
+        Offline("nas");
+        u.SequenceFinished();
+        await Run(u, TimeSpan.FromMinutes(5));
+        Assert.Equal(new[] { "POST /capture/sequences/q1/start", "POST /capture/sequences/q1/end" }, _server.Wire);
+    }
+
+    [Fact]
+    public async Task A_frame_without_a_folder_does_not_spin()
+    {
+        var u = Make();
+        u.FrameSaved("", null);
+        await Run(u, TimeSpan.FromHours(1)); // fails when it spins
+        Assert.Equal(1, u.Waiting);
+    }
+
+    [Fact]
+    public async Task Finishing_is_not_reported_as_done_when_the_key_is_refused_meanwhile()
+    {
+        var u = Make();
+        u.SequenceStarted("seq");
+        u.FrameSaved(Frame("1.fits"), null);
+        _server.Script.Enqueue(HttpStatusCode.Unauthorized);
+        var finish = u.FinishSessionAsync(TimeSpan.FromMinutes(5), CancellationToken.None);
+        await u.StepAsync(CancellationToken.None);
+        Assert.False(await finish);
+        Assert.Equal(3, u.Waiting);
+    }
+
+    [Fact]
+    public async Task An_entry_that_cannot_be_read_lets_frames_pass_but_no_end()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var u = Make();
+        u.FrameSaved(Frame("1.fits"), null);
+        u.SequenceFinished();
+        var queue = Directory.GetDirectories(Path.Combine(_dir, "queues"), "d-*").Single();
+        File.CreateSymbolicLink(Path.Combine(queue, "queue", "0000000000000000001-x.json"), "/proc/self/mem");
+        await Run(u, TimeSpan.FromMinutes(5));
+        Assert.Equal(1, Sent("1.fits"));
+        Assert.Equal(2, u.Waiting);
+        Assert.Equal(UploaderState.Retrying, u.Status.State);
     }
 }

@@ -367,7 +367,14 @@ public sealed class UploaderTests : IDisposable
         u.FrameSaved(Frame("1.fits"), null);
         u.SequenceFinished();
         await Drain(u);
-        Assert.Equal(new[] { "PUT /capture/sequences/q1/frames/1.fits", "POST /capture/sequences/q1/end" }, _server.Wire);
+        Assert.Equal(
+            new[]
+            {
+                "POST /capture/sequences/q1/start",
+                "PUT /capture/sequences/q1/frames/1.fits",
+                "POST /capture/sequences/q1/end",
+            },
+            _server.Wire);
     }
 
     // --- 4. which sequence a frame belongs to --------------------------------------

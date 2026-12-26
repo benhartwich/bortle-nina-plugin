@@ -76,7 +76,7 @@ public sealed class Uploader : IDisposable
     /// </summary>
     public static readonly TimeSpan LateFrameWindow = TimeSpan.FromMinutes(30);
 
-    /// <summary>A frame whose folder stays unreachable this long is given up.</summary>
+    /// <summary>A frame this old whose folder stays unreachable, look after look, is given up.</summary>
     public static readonly TimeSpan UnreachableGiveUp = TimeSpan.FromDays(7);
 
     /// <summary>
@@ -105,6 +105,9 @@ public sealed class Uploader : IDisposable
 
     internal TimeSpan Poll { get; set; } = TimeSpan.FromMilliseconds(500);
 
+    /// <summary>Whether a folder is there; on a dead share the answer takes long (tests: how long).</summary>
+    internal Func<string, bool> FolderReachable { get; set; } = Directory.Exists;
+
     private readonly QueueStore _store;
     private readonly BortleClient _client;
     private readonly Func<CaptureContext> _context;
@@ -121,7 +124,7 @@ public sealed class Uploader : IDisposable
     private readonly Holds _holds = new();
     private volatile bool _retryAll;
     private string? _aside;
-    private string? _loggedAside;
+    private string? _heldFor;
     private UploaderStatus _status;
     private (FrameQueue Pending, FrameQueue? Destination)? _view;
     private string? _lastSession;
@@ -134,6 +137,9 @@ public sealed class Uploader : IDisposable
     // NINA's own sequence is still running (its SequenceFinished not seen yet),
     // even when "Finish Bortle session" already ended Bortle's sequence.
     private bool _ninaRunning;
+
+    // The running sequence whose start was not queued (uploads were off).
+    private string? _unstarted;
 
     public event Action? StatusChanged;
 
@@ -273,6 +279,7 @@ public sealed class Uploader : IDisposable
     {
         var session = NewSession();
         var target = _store.For(_context());
+        if (!queue) lock (_sequences) _unstarted = session;
         // begun no later than the exposure that opened it: saving that frame
         // may have taken longer than the skew
         var start = exposed is { } t && t < _clock() ? t : _clock();
@@ -303,7 +310,28 @@ public sealed class Uploader : IDisposable
             // what follows is a sequence of its own, ended by NINA's finish
             session = Begin(null, queue: true, exposed: exposureStart);
         }
+        StartLate(session);
         Enqueue(EntryKind.Frame, session, path, target);
+    }
+
+    /// <summary>
+    /// Uploads were switched on mid-sequence: its start goes out before its
+    /// first frame. Should that frame have to step aside, the end would
+    /// otherwise reach a server that has never heard of the sequence.
+    /// </summary>
+    private void StartLate(string session)
+    {
+        string name;
+        lock (_sequences)
+        {
+            // not once it ended: a start after its end would open a night
+            if (_unstarted != session || _history.Count == 0) return;
+            var (id, _, end, queue) = _history[^1];
+            if (id != session || end is not null) return;
+            _unstarted = null;
+            name = queue;
+        }
+        _store.ByName(name).Enqueue(EntryKind.SessionStart, _clock(), session);
     }
 
     /// <summary>
@@ -335,7 +363,7 @@ public sealed class Uploader : IDisposable
         var (queue, end) = EndSequence(current);
         Forget(current);
         var settled = await WaitForSavesAsync(deadline, ct).ConfigureAwait(false);
-        while (end.Session is { } session ? queue.HasSession(session) : queue.Contains(end))
+        while (StillWaiting(queue, end))
         {
             if (_clock() >= deadline)
             {
@@ -350,6 +378,16 @@ public sealed class Uploader : IDisposable
             await Task.Delay(Poll, ct).ConfigureAwait(false);
         }
         return settled;
+    }
+
+    /// <summary>
+    /// Also where the entries went when the key turned out to be refused
+    /// meanwhile (<see cref="FrameQueue.RejectInto"/>).
+    /// </summary>
+    private bool StillWaiting(FrameQueue queue, QueueEntry end)
+    {
+        bool In(FrameQueue q) => end.Session is { } session ? q.HasSession(session) : q.Contains(end);
+        return In(queue) || (_store.ByName(queue.Name) is var now && now != queue && In(now));
     }
 
     /// <summary>NINA's own "sequence finished": queue the end, at once.</summary>
@@ -595,12 +633,18 @@ public sealed class Uploader : IDisposable
         var usePending = pending.Count > 0 && pending.TryOwn();
         _store.ReleaseExcept(usePending ? new[] { destination, pending } : new[] { destination });
 
-        FrameQueue queue;
-        QueueEntry? entry;
-        TimeSpan? due;
+        // Another profile or key: what is known about the old queue's frames
+        // must not hold back this one's.
+        if (_heldFor != destination.Name)
+        {
+            _heldFor = destination.Name;
+            _holds.Clear();
+        }
+
+        Choice next;
         try
         {
-            (queue, entry, due) = NextDue(destination, usePending ? pending : null);
+            next = Choose(destination, usePending ? pending : null);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -608,25 +652,32 @@ public sealed class Uploader : IDisposable
             Publish(UploaderState.Retrying, e.Message);
             return Backoff();
         }
-        if (entry is null && due is { } left)
+        if (next.Wait is { } left)
         {
-            // only frames that stepped aside are left
+            // only frames that stepped aside are left, and what waits for them
             Publish(UploaderState.Retrying, null);
-            return left;
+            return left > TimeSpan.Zero ? left : FirstRetry;
         }
-        if (entry is null)
+        if (next is not { Queue: { } queue, Entry: { } entry })
         {
             Publish(UploaderState.Idle, null);
             return TimeSpan.FromMinutes(1);
         }
         Publish(UploaderState.Sending, Describe(entry));
+        if (!next.Retry) _holds.TurnTaken();
+        var began = _clock();
         var (outcome, message) = await HandleAsync(entry, _client.With(context.Settings), ct).ConfigureAwait(false);
+        if (next.Retry && outcome != Outcome.Ok) _holds.RetryFailed(_clock(), _clock() - began);
         switch (outcome)
         {
             case Outcome.Ok:
                 queue.Remove(entry);
                 _holds.Sent(entry);
-                if (!destination.Accepted) destination.MarkAccepted();
+                // an end with nothing to end never asked the server
+                if (entry.Kind == EntryKind.Frame || entry.Session is not null)
+                {
+                    if (!destination.Accepted) destination.MarkAccepted();
+                }
                 _retry = FirstRetry;
                 _status = _status with { LastSent = _clock() };
                 Publish(UploaderState.Sending, null);
@@ -684,9 +735,8 @@ public sealed class Uploader : IDisposable
     /// </summary>
     private TimeSpan? StepAside(QueueEntry entry, string? message, TimeSpan? wait)
     {
-        if (wait is null && message != _loggedAside)
+        if (_holds.JustAside) // once, not on every further try
         {
-            _loggedAside = message; // once, not on every further try
             _log.Info($"Bortle upload: {Describe(entry)} waits, the others go on: {message}");
         }
         Publish(UploaderState.Retrying, message);
@@ -694,28 +744,77 @@ public sealed class Uploader : IDisposable
     }
 
     /// <summary>
-    /// The earliest entry that may be tried now. Without one, and with frames
-    /// that stepped aside still waiting, how long until the first of them.
+    /// What to do next: an entry, whether it is another try of a frame that
+    /// stepped aside, or how long to wait when only such frames are left.
     /// </summary>
-    private (FrameQueue, QueueEntry?, TimeSpan?) NextDue(FrameQueue destination, FrameQueue? pending)
+    private readonly record struct Choice(FrameQueue? Queue, QueueEntry? Entry, bool Retry, TimeSpan? Wait);
+
+    /// <summary>
+    /// Entries go in capture order. A frame that stepped aside gets its next
+    /// try in between, the one waiting longest first, but only while such
+    /// tries do not take the others' time (<see cref="Holds.MayRetry"/>).
+    /// </summary>
+    private Choice Choose(FrameQueue destination, FrameQueue? pending)
     {
         var now = _clock();
-        TimeSpan? due = null;
-        foreach (var idle in new[] { false, true })
+        // entry ids begin with the capture time, then a counter
+        var ids = destination.Ids().Select(id => (Id: id, Queue: destination)).ToList();
+        if (pending is not null)
         {
-            due = null;
-            bool Skip(QueueEntry e)
-            {
-                if (_holds.Holding(e, now, idle) is not { } held) return false;
-                if (due is null || held.Left < due) due = held.Left;
-                _aside ??= held.Reason;
-                return true;
-            }
-            var (queue, entry) = Next(destination, pending, Skip);
-            if (entry is not null) return (queue, entry, null);
-            if (due is null) break; // nothing there at all
+            ids.AddRange(pending.Ids().Select(id => (id, pending)));
+            ids.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
         }
-        return (destination, null, due);
+        var orderHeld = _holds.LineHoldsOrder(now);
+        Choice? fresh = null, waiting = null;
+        (Choice Choice, DateTimeOffset Since)? due = null, idle = null;
+        TimeSpan? wait = null;
+        Exception? unreadable = null;
+        foreach (var (id, queue) in ids)
+        {
+            QueueEntry? entry;
+            try
+            {
+                entry = queue.Read(id);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                unreadable ??= e; // locked for a moment (a virus scanner, a backup)
+                continue;
+            }
+            if (entry is null) continue;
+            if (_holds.Holding(entry, now) is { } held)
+            {
+                _aside ??= held.Reason;
+                var again = new Choice(queue, entry, true, null);
+                if (held.Left == TimeSpan.Zero && (due is null || held.Since < due.Value.Since))
+                {
+                    due = (again, held.Since);
+                }
+                if (held.IdleLeft == TimeSpan.Zero && (idle is null || held.Since < idle.Value.Since))
+                {
+                    idle = (again, held.Since);
+                }
+                if (wait is null || held.IdleLeft < wait) wait = held.IdleLeft;
+                continue;
+            }
+            // Frames may pass an entry that cannot be read; a start or an end
+            // may not, it could be the start this end belongs to.
+            if (fresh is not null || (entry.Kind != EntryKind.Frame && unreadable is not null)) continue;
+            if (entry.Kind != EntryKind.Frame && orderHeld)
+            {
+                waiting ??= new Choice(queue, entry, false, null);
+                continue;
+            }
+            fresh = new Choice(queue, entry, false, null);
+            if (!_holds.Any) break;
+        }
+        if (due is { } d && (fresh is null || _holds.MayRetry(now))) return d.Choice;
+        if (fresh is { } f) return f;
+        if (idle is { } i) return i.Choice;
+        if (unreadable is not null) throw unreadable;
+        // the frames it would wait for are not in these queues
+        if (wait is null && waiting is { } w) return w;
+        return new Choice(null, null, false, wait);
     }
 
     private TimeSpan Backoff()
@@ -723,20 +822,6 @@ public sealed class Uploader : IDisposable
         var wait = _retry;
         _retry = TimeSpan.FromTicks(Math.Min(_retry.Ticks * 2, MaxRetry.Ticks));
         return wait;
-    }
-
-    /// <summary>The earliest captured entry of the two queues.</summary>
-    private static (FrameQueue, QueueEntry?) Next(
-        FrameQueue destination, FrameQueue? pending, Func<QueueEntry, bool> skip)
-    {
-        var fromDestination = destination.Peek(skip);
-        var fromPending = pending?.Peek(skip);
-        if (fromPending is null) return (destination, fromDestination);
-        if (fromDestination is null) return (pending!, fromPending);
-        // entry ids begin with the capture time, then a counter
-        return string.CompareOrdinal(fromPending.Id, fromDestination.Id) < 0
-            ? (pending!, fromPending)
-            : (destination, fromDestination);
     }
 
     private async Task<(Outcome, string?)> HandleAsync(QueueEntry entry, BortleClient client, CancellationToken ct)
@@ -766,11 +851,14 @@ public sealed class Uploader : IDisposable
                     // Gone for good only when its folder is there and it is
                     // not: a network share that dropped out takes the folder.
                     var folder = System.IO.Path.GetDirectoryName(entry.Path);
-                    if (folder is not null && Directory.Exists(folder))
+                    if (folder is not null && FolderReachable(folder))
                     {
-                        return (Outcome.Drop, "the file is gone");
+                        // unless the share came back between the two looks
+                        return File.Exists(entry.Path)
+                            ? (Outcome.FileBusy, "the file was not reachable for a moment")
+                            : (Outcome.Drop, "the file is gone");
                     }
-                    if (_clock() - entry.Created > UnreachableGiveUp)
+                    if (_clock() - entry.Created > UnreachableGiveUp && _holds.FolderGivenUp(entry))
                     {
                         return (Outcome.Drop, $"its folder has been unreachable for {UnreachableGiveUp.TotalDays:0} days");
                     }

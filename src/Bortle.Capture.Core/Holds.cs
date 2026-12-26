@@ -15,6 +15,13 @@ internal sealed class Holds
     internal const int Tries = 3;
 
     /// <summary>
+    /// Looks at an unreachable folder before its old frames are given up: the
+    /// age of a frame alone says nothing when the PC was off for a week and
+    /// the NAS is still starting. Counted, so a jumping clock changes nothing.
+    /// </summary>
+    internal const int GiveUpTries = 12;
+
+    /// <summary>
     /// How long a frame whose upload ran into the time limit lets the others
     /// go first, doubling up to <see cref="MaxStallHold"/>: each further try
     /// may cost the full limit again.
@@ -22,17 +29,28 @@ internal sealed class Holds
     internal static readonly TimeSpan StallHold = TimeSpan.FromMinutes(30);
     internal static readonly TimeSpan MaxStallHold = TimeSpan.FromHours(4);
 
+    /// <summary>
+    /// How long starts and ends wait for the frames of a line that carried
+    /// none: as long as the server keeps a silent night open.
+    /// </summary>
+    internal static readonly TimeSpan MaxLineHold = TimeSpan.FromHours(6);
+
     private sealed class Hold
     {
         public int Failures;
         public bool Aside;
-        public string? Folder;
+        public string Folder = "";
         public string Reason = "";
         public DateTimeOffset Since;
         /// <summary>How long to wait while other entries can go.</summary>
         public TimeSpan Wait;
         /// <summary>How long to wait when nothing else is left to send.</summary>
         public TimeSpan IdleWait;
+        public bool Stall;
+        /// <summary>Another frame got through since this one timed out.</summary>
+        public bool OthersPassed;
+        /// <summary>Timed out again although others get through: it is this frame, not the line.</summary>
+        public bool Bad;
 
         // From the time that passed, not a fixed end: a clock set back must
         // not hold a frame for hours.
@@ -40,42 +58,98 @@ internal sealed class Holds
         {
             var passed = now - Since;
             var wait = idle ? IdleWait : Wait;
-            return !Aside || passed < TimeSpan.Zero || passed >= wait ? TimeSpan.Zero : wait - passed;
+            return passed < TimeSpan.Zero || passed >= wait ? TimeSpan.Zero : wait - passed;
         }
     }
 
+    /// <summary>Why an entry is aside, since when, and how long still.</summary>
+    internal sealed record Held(string Reason, DateTimeOffset Since, TimeSpan Left, TimeSpan IdleLeft);
+
     private readonly Dictionary<string, Hold> _frames = new();
     private readonly Dictionary<string, Hold> _folders = new();
-    private string? _lastStalled;
 
-    /// <summary>What still keeps this entry aside, or null when it may be tried.</summary>
-    public (TimeSpan Left, string Reason)? Holding(QueueEntry entry, DateTimeOffset now, bool idle)
+    // The line: the frame that timed out last, since when no frame gets
+    // through, and, once one does again, the frames still owed a try before
+    // starts and ends go on.
+    private string? _lastStalled;
+    private DateTimeOffset? _lineSince;
+    private bool _lineOpen;
+    private readonly HashSet<string> _owed = new();
+
+    // Retries that failed cost the others time: the next one waits three
+    // times as long as the last one took, and, whatever the clock does, never
+    // follows another one while something else is waiting.
+    private bool _retriedLast;
+    private DateTimeOffset _retriedAt;
+    private TimeSpan _retryPause;
+
+    public bool Any => _frames.Count > 0 || _folders.Count > 0;
+
+    /// <summary>The last failure put its frame (or folder) aside for the first time.</summary>
+    public bool JustAside { get; private set; }
+
+    /// <summary>What keeps this entry aside, or null when it takes its turn in order.</summary>
+    public Held? Holding(QueueEntry entry, DateTimeOffset now)
     {
         // Starts and ends never step aside: an end must not overtake its start.
         if (entry.Kind != EntryKind.Frame) return null;
-        (TimeSpan Left, string Reason)? found = null;
-        if (_frames.TryGetValue(entry.Id, out var frame) && frame.Left(now, idle) is var a && a > TimeSpan.Zero)
+        _frames.TryGetValue(entry.Id, out var frame);
+        _folders.TryGetValue(FolderOf(entry), out var folder);
+        Held? held = null;
+        foreach (var hold in new[] { frame, folder })
         {
-            found = (a, frame.Reason);
+            if (hold is not { Aside: true }) continue;
+            var next = new Held(hold.Reason, hold.Since, hold.Left(now, false), hold.Left(now, true));
+            if (held is null || next.Left > held.Left) held = next;
         }
-        if (FolderOf(entry) is { } folder
-            && _folders.TryGetValue(folder, out var hold)
-            && hold.Left(now, idle) is var b && b > TimeSpan.Zero
-            && (found is null || b > found.Value.Left))
-        {
-            found = (b, hold.Reason);
-        }
-        return found;
+        return held;
+    }
+
+    /// <summary>
+    /// A frame timed out, then another: the line carries nothing. Starts and
+    /// ends wait until the frames had a try on a line that works again, so
+    /// the end of a night does not overtake the night.
+    /// </summary>
+    public bool LineHoldsOrder(DateTimeOffset now) =>
+        _lineSince is { } since && now >= since && now - since < MaxLineHold
+        && (_owed.Count > 0 || (_lineOpen && _frames.Values.Any(h => h.Stall && !h.Bad)));
+
+    /// <summary>Whether a frame that stepped aside may be tried although others are waiting.</summary>
+    public bool MayRetry(DateTimeOffset now)
+    {
+        if (_retriedLast) return false;
+        var passed = now - _retriedAt;
+        return passed < TimeSpan.Zero || passed >= _retryPause;
+    }
+
+    /// <summary>An entry in its normal turn is being sent.</summary>
+    public void TurnTaken() => _retriedLast = false;
+
+    /// <summary>A frame that had stepped aside failed again, after this long.</summary>
+    public void RetryFailed(DateTimeOffset now, TimeSpan took)
+    {
+        _retriedLast = true;
+        _retriedAt = now;
+        _retryPause = took > TimeSpan.Zero ? took * 3 : TimeSpan.Zero;
     }
 
     /// <summary>
     /// The folder is not reachable. Counted for the folder, not the frame: a
     /// share that dropped out takes all its frames, and they must not use up
-    /// their tries one after the other. Returns how long to wait at the head,
-    /// or null when its frames stepped aside.
+    /// their tries one after the other. Nor must its other folders: once one
+    /// is aside, the next goes at its first failure. Returns how long to wait
+    /// at the head, or null when its frames stepped aside.
     /// </summary>
-    public TimeSpan? FolderFailed(QueueEntry entry, string? reason, DateTimeOffset now) =>
-        Failed(_folders, FolderOf(entry) ?? "", FolderOf(entry), reason, now, Tries);
+    public TimeSpan? FolderFailed(QueueEntry entry, string? reason, DateTimeOffset now)
+    {
+        var folder = FolderOf(entry);
+        var known = _folders.Any(f => f.Key != folder && f.Value.Aside);
+        return Failed(_folders, folder, folder, reason, now, known ? 1 : Tries);
+    }
+
+    /// <summary>The folder was looked at often enough to believe it stays away.</summary>
+    public bool FolderGivenUp(QueueEntry entry) =>
+        _folders.TryGetValue(FolderOf(entry), out var hold) && hold.Failures >= GiveUpTries;
 
     /// <summary>
     /// The file cannot be read. Once one file of a folder has stepped aside,
@@ -84,8 +158,8 @@ internal sealed class Holds
     public TimeSpan? FileFailed(QueueEntry entry, string? reason, DateTimeOffset now)
     {
         var folder = FolderOf(entry);
-        if (folder is not null) _folders.Remove(folder); // it answered
-        var known = _frames.Any(f => f.Key != entry.Id && f.Value.Aside && f.Value.Folder == folder);
+        _folders.Remove(folder); // it answered
+        var known = _frames.Any(f => f.Key != entry.Id && f.Value.Aside && !f.Value.Stall && f.Value.Folder == folder);
         return Failed(_frames, entry.Id, folder, reason, now, known ? 1 : Tries);
     }
 
@@ -96,15 +170,34 @@ internal sealed class Holds
     /// </summary>
     public bool Stalled(QueueEntry entry, string? reason, DateTimeOffset now)
     {
-        if (!_frames.TryGetValue(entry.Id, out var hold)) _frames[entry.Id] = hold = new Hold();
+        if (!_frames.TryGetValue(entry.Id, out var hold))
+        {
+            _frames[entry.Id] = hold = new Hold { Folder = FolderOf(entry) };
+        }
+        JustAside = !hold.Aside;
+        if (!hold.Stall) hold.Failures = 0; // it was locked before, a different trouble
         hold.Failures++;
         hold.Aside = true;
+        hold.Stall = true;
+        hold.Bad |= hold.OthersPassed;
+        hold.OthersPassed = false;
         hold.Reason = reason ?? "";
         hold.Since = now;
         hold.Wait = Doubled(StallHold, hold.Failures, MaxStallHold);
-        hold.IdleWait = Doubled(Uploader.FirstRetry, hold.Failures, Uploader.MaxRetry);
+        // With nothing else to send, soon again: the line may be back. Not
+        // for a frame known to be the trouble; it would take the whole night.
+        hold.IdleWait = hold.Bad
+            ? Doubled(Uploader.MaxRetry, hold.Failures, MaxStallHold)
+            : Doubled(Uploader.FirstRetry, hold.Failures, Uploader.MaxRetry);
+        Settle(entry.Id);
+        if (hold.Bad) return false;
         var line = _lastStalled is not null && _lastStalled != entry.Id;
         _lastStalled = entry.Id;
+        if (line)
+        {
+            _lineSince ??= now;
+            _lineOpen = true;
+        }
         return line;
     }
 
@@ -113,35 +206,64 @@ internal sealed class Holds
     {
         if (entry.Kind != EntryKind.Frame) return;
         Forget(entry);
-        if (FolderOf(entry) is { } folder) _folders.Remove(folder);
+        _folders.Remove(FolderOf(entry));
         _lastStalled = null;
+        foreach (var (id, hold) in _frames)
+        {
+            if (!hold.Stall) continue;
+            hold.OthersPassed = true;
+            if (!_lineOpen || hold.Bad) continue;
+            // the line was to blame: due now, in the order of the queue
+            hold.Since = DateTimeOffset.MinValue;
+            _owed.Add(id);
+        }
+        _lineOpen = false;
+        if (_owed.Count == 0) _lineSince = null;
     }
 
     /// <summary>The entry left the queue.</summary>
-    public void Forget(QueueEntry entry) => _frames.Remove(entry.Id);
+    public void Forget(QueueEntry entry)
+    {
+        _frames.Remove(entry.Id);
+        Settle(entry.Id);
+    }
 
     /// <summary>Everything may be tried again now.</summary>
     public void Clear()
     {
         _frames.Clear();
         _folders.Clear();
+        _owed.Clear();
         _lastStalled = null;
+        _lineSince = null;
+        _lineOpen = false;
+        _retryPause = TimeSpan.Zero;
+        _retriedLast = false;
     }
 
-    private static TimeSpan? Failed(
-        Dictionary<string, Hold> holds, string key, string? folder, string? reason, DateTimeOffset now, int tries)
+    private void Settle(string id)
+    {
+        if (_owed.Remove(id) && _owed.Count == 0 && !_lineOpen) _lineSince = null;
+    }
+
+    private TimeSpan? Failed(
+        Dictionary<string, Hold> holds, string key, string folder, string? reason, DateTimeOffset now, int tries)
     {
         if (!holds.TryGetValue(key, out var hold)) holds[key] = hold = new Hold { Folder = folder };
         hold.Failures++;
+        hold.Stall = false;
         hold.Reason = reason ?? "";
         hold.Since = now;
         hold.Wait = hold.IdleWait = Doubled(Uploader.FirstRetry, hold.Failures, Uploader.MaxRetry);
-        hold.Aside = hold.Aside || hold.Failures >= tries;
-        return hold.Aside ? null : hold.Wait;
+        var aside = hold.Aside || hold.Failures >= tries;
+        JustAside = aside && !hold.Aside;
+        hold.Aside = aside;
+        Settle(key);
+        return aside ? null : hold.Wait;
     }
 
     private static TimeSpan Doubled(TimeSpan first, int times, TimeSpan max) =>
-        TimeSpan.FromTicks(Math.Min(first.Ticks << Math.Min(times - 1, 10), max.Ticks));
+        TimeSpan.FromTicks(Math.Min(first.Ticks << Math.Min(times - 1, 16), max.Ticks));
 
-    private static string? FolderOf(QueueEntry entry) => System.IO.Path.GetDirectoryName(entry.Path);
+    private static string FolderOf(QueueEntry entry) => System.IO.Path.GetDirectoryName(entry.Path) ?? "";
 }
