@@ -54,6 +54,8 @@ internal sealed class Holds
         public bool OthersPassed;
         /// <summary>How often it failed although others got through.</summary>
         public int Alone;
+        /// <summary>How often the server failed on it since it was found to be bad.</summary>
+        public int BadTries;
         /// <summary>It is this frame, not the line or the server.</summary>
         public bool Bad;
 
@@ -129,6 +131,12 @@ internal sealed class Holds
             && (_lineOpen || _owed.Contains(f.Key))
             // not for a frame whose share is gone as well: that is its own trouble
             && !(_folders.TryGetValue(f.Value.Folder, out var folder) && folder.Aside));
+
+    /// <summary>
+    /// Nothing gets through just now: a frame not tried yet tells more than
+    /// another try of one that failed.
+    /// </summary>
+    public bool LineOpen => _lineOpen;
 
     /// <summary>Whether a frame that stepped aside may be tried although others are waiting.</summary>
     public bool MayRetry(DateTimeOffset now)
@@ -235,8 +243,8 @@ internal sealed class Holds
         hold.Aside = true;
         hold.Stall = true;
         if (hold.OthersPassed) hold.Alone++;
-        // a server that comes and goes can fail one frame by chance, once
-        hold.Bad |= hold.Alone >= (timedOut ? 1 : 2);
+        // a server that comes and goes can fail one frame by chance
+        hold.Bad |= hold.Alone >= (timedOut ? 1 : Tries);
         hold.OthersPassed = false;
         hold.Reason = reason ?? "";
         hold.Since = now;
@@ -246,6 +254,12 @@ internal sealed class Holds
         hold.IdleWait = hold.Bad
             ? Doubled(Uploader.MaxRetry, hold.Failures, MaxStallHold)
             : Doubled(Uploader.FirstRetry, hold.Failures, Uploader.MaxRetry);
+        if (hold.Bad && !timedOut)
+        {
+            // From when it was found to be bad, not from every outage before:
+            // it may still be a good one, and a refusal costs little.
+            hold.Wait = hold.IdleWait = Doubled(Uploader.MaxRetry, ++hold.BadTries, MaxStallHold);
+        }
         // an outage sets every frame aside: only the bad ones are worth a line
         JustAside = timedOut ? !wasAside : hold.Bad && !wasBad;
         Settle(entry.Id);

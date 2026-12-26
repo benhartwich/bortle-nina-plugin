@@ -825,7 +825,8 @@ public sealed class Uploader : IDisposable
             break;
         }
         if (all && unreadable is null) _holds.KeepFolders(folders);
-        if (due is { } d && (fresh is null || _holds.MayRetry(now))) return d.Choice;
+        var probe = _holds.LineOpen && fresh is { Entry.Kind: EntryKind.Frame };
+        if (due is { } d && (fresh is null || (!probe && _holds.MayRetry(now)))) return d.Choice;
         if (fresh is { } f) return f;
         if (idle is { } i) return i.Choice;
         if (unreadable is not null) throw unreadable;

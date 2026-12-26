@@ -197,7 +197,7 @@ public sealed class StuckFrameNightsTests : IDisposable
 
     [Theory]
     [InlineData(1)]
-    [InlineData(4)]
+    [InlineData(8)]
     public async Task Frames_the_server_always_fails_on_do_not_block_the_night(int bad)
     {
         // issue #15: a 504 from a proxy for these frames, everything else is taken
@@ -210,10 +210,16 @@ public sealed class StuckFrameNightsTests : IDisposable
         await Run(u, TimeSpan.FromHours(1), () => u.Waiting == bad);
         Assert.Equal(50, _server.Stored("/good"));
         Assert.Equal(1, _server.Stored("/end"));
-        // and they do not cost much from then on
-        var tries = _server.Wire.Count;
-        await Run(u, TimeSpan.FromHours(10));
-        Assert.True(_server.Wire.Count - tries <= 12 * bad, $"{_server.Wire.Count - tries} tries in 10 h");
+        // and they do not cost much while the next night comes in
+        var before = _server.Wire.Count;
+        for (var i = 0; i < 120; i++)
+        {
+            u.FrameSaved(Frame($"next{i}.fits"), null);
+            await Run(u, TimeSpan.FromMinutes(5));
+        }
+        Assert.Equal(120, _server.Stored("/next"));
+        var tries = _server.Wire.Skip(before).Count(w => w.Contains("/frames/bad"));
+        Assert.True(tries <= 14 * bad, $"{tries} tries in 10 h");
         _server.Answer = _ => HttpStatusCode.OK;
         await Run(u, TimeSpan.FromHours(5));
         Assert.Equal(0, u.Waiting);
@@ -249,6 +255,40 @@ public sealed class StuckFrameNightsTests : IDisposable
         Assert.True(_now - back <= Uploader.MaxRetry, $"took {_now - back} to notice");
         Assert.Equal(20, _server.Stored("/frames/f"));
         Assert.EndsWith("/end", _server.Wire[^1]);
+    }
+
+    [Fact]
+    public async Task A_shaky_server_does_not_make_good_frames_wait_for_hours()
+    {
+        var slowest = TimeSpan.Zero;
+        for (var seed = 0; seed < 8; seed++)
+        {
+            var random = new Random(seed);
+            _server.Answer = p => random.Next(2) == 0 ? HttpStatusCode.BadGateway : HttpStatusCode.OK;
+            var u = Make("shaky" + seed);
+            var saved = new Dictionary<string, DateTimeOffset>();
+            var end = _now + TimeSpan.FromHours(8);
+            var next = _now;
+            while (_now < end || (u.Waiting > 0 && _now < end + TimeSpan.FromDays(2)))
+            {
+                for (; next <= _now && next < end; next += TimeSpan.FromMinutes(5))
+                {
+                    var name = $"s{seed}_{saved.Count}_.fits";
+                    saved[name] = _now;
+                    u.FrameSaved(Frame(name), null, _now);
+                }
+                var seen = _server.Wire.Count;
+                var wait = await u.StepAsync(CancellationToken.None);
+                foreach (var w in _server.Wire.Skip(seen).Where(w => w.StartsWith("200") && w.Contains("/frames/")))
+                {
+                    var took = _now - saved[w[(w.LastIndexOf('/') + 1)..]];
+                    if (took > slowest) slowest = took;
+                }
+                if (wait is { } pause) _now = next < end && _now + pause > next ? next : _now + pause;
+            }
+            Assert.Equal(0, u.Waiting);
+        }
+        Assert.True(slowest < TimeSpan.FromHours(2), $"slowest frame {slowest}");
     }
 
     [Fact]
