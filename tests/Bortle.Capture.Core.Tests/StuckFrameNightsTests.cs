@@ -123,7 +123,7 @@ public sealed class StuckFrameNightsTests : IDisposable
     {
         var u = Make();
         u.FrameSaved(Frame("bad.fits"), null);
-        _server.Answer = p => p.Contains("bad") ? Stall() : HttpStatusCode.OK;
+        _server.Answer = p => p.Contains("/frames/bad") ? Stall() : HttpStatusCode.OK;
         for (var i = 0; i < 6; i++)
         {
             u.FrameSaved(Frame($"good{i}.fits"), null);
@@ -165,7 +165,7 @@ public sealed class StuckFrameNightsTests : IDisposable
         var u = Make();
         u.FrameSaved(Frame("bad.fits"), null);
         var stall = true;
-        _server.Answer = p => !p.Contains("bad") ? HttpStatusCode.OK : stall ? Stall() : HttpStatusCode.GatewayTimeout;
+        _server.Answer = p => !p.Contains("/frames/bad") ? HttpStatusCode.OK : stall ? Stall() : HttpStatusCode.GatewayTimeout;
         await u.StepAsync(CancellationToken.None);
         stall = false;
         _now += TimeSpan.FromHours(1);
@@ -188,11 +188,126 @@ public sealed class StuckFrameNightsTests : IDisposable
         u.FrameSaved(Frame("bad.fits"), null);
         for (var i = 0; i < 5; i++) u.FrameSaved(Frame($"good{i}.fits"), null);
         u.SequenceFinished();
-        _server.Answer = p => p.Contains("bad") ? HttpStatusCode.RequestTimeout : HttpStatusCode.OK;
+        _server.Answer = p => p.Contains("/frames/bad") ? HttpStatusCode.RequestTimeout : HttpStatusCode.OK;
         await Run(u, TimeSpan.FromMinutes(5));
         Assert.Equal(5, _server.Stored("/good"));
         Assert.Equal(1, _server.Stored("/end"));
         Assert.Equal(1, u.Waiting);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public async Task Frames_the_server_always_fails_on_do_not_block_the_night(int bad)
+    {
+        // issue #15: a 504 from a proxy for these frames, everything else is taken
+        var u = Make();
+        u.SequenceStarted(null);
+        for (var i = 0; i < bad; i++) u.FrameSaved(Frame($"bad{i}.fits"), null);
+        for (var i = 0; i < 50; i++) u.FrameSaved(Frame($"good{i}.fits"), null);
+        u.SequenceFinished();
+        _server.Answer = p => p.Contains("/frames/bad") ? HttpStatusCode.GatewayTimeout : HttpStatusCode.OK;
+        await Run(u, TimeSpan.FromHours(1), () => u.Waiting == bad);
+        Assert.Equal(50, _server.Stored("/good"));
+        Assert.Equal(1, _server.Stored("/end"));
+        // and they do not cost much while the next night comes in
+        var before = _server.Wire.Count;
+        for (var i = 0; i < 120; i++)
+        {
+            u.FrameSaved(Frame($"next{i}.fits"), null);
+            await Run(u, TimeSpan.FromMinutes(5));
+        }
+        Assert.Equal(120, _server.Stored("/next"));
+        var tries = _server.Wire.Skip(before).Count(w => w.Contains("/frames/bad"));
+        Assert.True(tries <= 14 * bad, $"{tries} tries in 10 h");
+        _server.Answer = _ => HttpStatusCode.OK;
+        await Run(u, TimeSpan.FromHours(5));
+        Assert.Equal(0, u.Waiting);
+    }
+
+    [Fact]
+    public async Task A_bad_frame_alone_goes_aside_when_the_next_one_is_taken()
+    {
+        var u = Make();
+        u.FrameSaved(Frame("bad.fits"), null);
+        _server.Answer = p => p.Contains("/frames/bad") ? HttpStatusCode.BadGateway : HttpStatusCode.OK;
+        await Run(u, TimeSpan.FromHours(1));
+        Assert.InRange(_server.Wire.Count, 12, 20); // as before: at least every 5 min
+        u.FrameSaved(Frame("good.fits"), null);
+        await Run(u, TimeSpan.FromMinutes(11), () => _server.Stored("/good") == 1);
+        Assert.Equal(1, _server.Stored("/good"));
+    }
+
+    [Fact]
+    public async Task After_a_server_outage_the_night_arrives_whole_before_its_end()
+    {
+        var u = Make();
+        u.SequenceStarted(null);
+        await u.StepAsync(CancellationToken.None);
+        for (var i = 0; i < 20; i++) u.FrameSaved(Frame($"f{i}_.fits"), null);
+        u.SequenceFinished();
+        _server.Answer = _ => HttpStatusCode.ServiceUnavailable;
+        await Run(u, TimeSpan.FromHours(5));
+        Assert.True(_server.Wire.Count < 80, $"{_server.Wire.Count} requests in 5 h");
+        _server.Answer = _ => HttpStatusCode.OK;
+        var back = _now;
+        await Run(u, TimeSpan.FromHours(1), () => u.Waiting == 0);
+        Assert.True(_now - back <= Uploader.MaxRetry, $"took {_now - back} to notice");
+        Assert.Equal(20, _server.Stored("/frames/f"));
+        Assert.EndsWith("/end", _server.Wire[^1]);
+    }
+
+    [Fact]
+    public async Task A_shaky_server_does_not_make_good_frames_wait_for_hours()
+    {
+        var slowest = TimeSpan.Zero;
+        for (var seed = 0; seed < 8; seed++)
+        {
+            var random = new Random(seed);
+            _server.Answer = p => random.Next(2) == 0 ? HttpStatusCode.BadGateway : HttpStatusCode.OK;
+            var u = Make("shaky" + seed);
+            var saved = new Dictionary<string, DateTimeOffset>();
+            var end = _now + TimeSpan.FromHours(8);
+            var next = _now;
+            while (_now < end || (u.Waiting > 0 && _now < end + TimeSpan.FromDays(2)))
+            {
+                for (; next <= _now && next < end; next += TimeSpan.FromMinutes(5))
+                {
+                    var name = $"s{seed}_{saved.Count}_.fits";
+                    saved[name] = _now;
+                    u.FrameSaved(Frame(name), null, _now);
+                }
+                var seen = _server.Wire.Count;
+                var wait = await u.StepAsync(CancellationToken.None);
+                foreach (var w in _server.Wire.Skip(seen).Where(w => w.StartsWith("200") && w.Contains("/frames/")))
+                {
+                    var took = _now - saved[w[(w.LastIndexOf('/') + 1)..]];
+                    if (took > slowest) slowest = took;
+                }
+                if (wait is { } pause) _now = next < end && _now + pause > next ? next : _now + pause;
+            }
+            Assert.Equal(0, u.Waiting);
+        }
+        Assert.True(slowest < TimeSpan.FromHours(2), $"slowest frame {slowest}");
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge)]
+    public async Task New_frames_that_all_fail_do_not_hold_back_the_good_ones_of_an_outage(HttpStatusCode answer)
+    {
+        var u = Make();
+        for (var i = 0; i < 10; i++) u.FrameSaved(Frame($"old{i}.fits"), null);
+        _server.Answer = _ => HttpStatusCode.ServiceUnavailable;
+        await Run(u, TimeSpan.FromHours(2));
+        // the server is back, but every new frame is too much for the proxy
+        _server.Answer = p => p.Contains("/frames/new") ? answer : HttpStatusCode.OK;
+        for (var i = 0; i < 160; i++)
+        {
+            u.FrameSaved(Frame($"new{i}.fits"), null);
+            await Run(u, TimeSpan.FromMinutes(3));
+        }
+        Assert.Equal(10, _server.Stored("/frames/old"));
     }
 
     [Fact]
@@ -232,6 +347,7 @@ public sealed class StuckFrameNightsTests : IDisposable
         string[] shares = { "a", "b", "c" };
         var gone = new HashSet<string>();
         var endless = new HashSet<string>();
+        var refused = new HashSet<string>();
         var trouble = 0; // 1: the server fails, 2: nothing finishes
         foreach (var share in shares) Directory.CreateDirectory(Path.Combine(_dir, root, share));
 
@@ -256,6 +372,7 @@ public sealed class StuckFrameNightsTests : IDisposable
         _server.Wire.Clear();
         _server.Answer = p => trouble == 1 ? HttpStatusCode.BadGateway
             : trouble == 2 || endless.Any(p.Contains) ? Stall()
+            : refused.Any(p.Contains) ? HttpStatusCode.GatewayTimeout
             : HttpStatusCode.OK;
         var u = Make(root);
         var frames = 0;
@@ -281,6 +398,7 @@ public sealed class StuckFrameNightsTests : IDisposable
                     break;
                 case >= 4:
                     if (random.Next(16) == 0) endless.Add($"f{frames}_");
+                    if (random.Next(16) == 0) refused.Add($"f{frames}_");
                     u.FrameSaved(Save($"f{frames++}_.fits", shares[random.Next(3)]), null, _now);
                     break;
             }
@@ -301,6 +419,7 @@ public sealed class StuckFrameNightsTests : IDisposable
         if (running) u.SequenceFinished();
         trouble = 0;
         endless.Clear();
+        refused.Clear();
         foreach (var share in gone.ToList()) Flip(share);
         await Run(u, TimeSpan.FromDays(2), () => u.Waiting == 0);
         if (u.Waiting > 0) wrong.Add($"{seed}: {u.Waiting} never sent");

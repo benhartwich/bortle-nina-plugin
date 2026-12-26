@@ -45,8 +45,10 @@ N.I.N.A.
    instances never overwrite each other's entries, and only one of them sends
    a given queue at a time.
 3. **Something fails.**
-   - **Network or server down:** the frame stays at the head of the queue and
-     is retried after 10 s, then doubling up to 5 min. The queue survives
+   - **Network or server down:** the queue waits and tries again after 10 s,
+     then doubling up to 5 min. After three failures of the same frame it tries
+     another one each time: if that arrives, the first frame was the trouble
+     and steps aside; if not, everything keeps waiting. The queue survives
      N.I.N.A. and the PC restarting.
    - **One frame that cannot be sent** (its folder is unreachable, the file is
      locked): after three tries it steps aside and the others go on. It is

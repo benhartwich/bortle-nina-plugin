@@ -217,7 +217,7 @@ public sealed class StuckFrameTests : IDisposable
         u.FrameSaved(Frame("bad1.fits"), null);
         u.FrameSaved(Frame("bad2.fits"), null);
         for (var i = 0; i < 5; i++) u.FrameSaved(Frame($"{i}.fits"), null);
-        _server.TimesOut = p => p.Contains("bad");
+        _server.TimesOut = p => p.Contains("/frames/bad");
         await Run(u, TimeSpan.FromMinutes(1));
         Assert.Equal(2, u.Waiting);
     }
@@ -226,18 +226,23 @@ public sealed class StuckFrameTests : IDisposable
     [InlineData(HttpStatusCode.BadGateway)]
     [InlineData(HttpStatusCode.NotFound)]
     [InlineData(HttpStatusCode.TooManyRequests)]
-    public async Task A_server_failure_still_stops_the_whole_queue_in_order(HttpStatusCode status)
+    public async Task A_server_failure_still_stops_the_whole_queue(HttpStatusCode status)
     {
         var u = Make();
         u.SequenceStarted("seq");
         u.FrameSaved(Frame("1.fits"), null);
         u.FrameSaved(Frame("2.fits"), null);
+        u.SequenceFinished();
         await u.StepAsync(CancellationToken.None);
         for (var i = 0; i < 8; i++) _server.Script.Enqueue(status);
+        // one request per pause, 10 s doubling up to 5 min, whichever frame it is
+        await Run(u, TimeSpan.FromMinutes(20));
+        Assert.InRange(_server.Calls.Count, 7, 9);
+        Assert.DoesNotContain(_server.Wire, c => c.EndsWith("/end"));
         await Run(u, TimeSpan.FromHours(1));
-        Assert.Equal(9, Sent("1.fits"));
-        Assert.Equal(1, Sent("2.fits"));
-        Assert.EndsWith("/2.fits", _server.Wire[^1]);
+        Assert.Equal(0, u.Waiting);
+        Assert.EndsWith("/end", _server.Wire[^1]);
+        Assert.Equal(1 + 8 + 2 + 1, _server.Calls.Count); // start, failures, frames, end
     }
 
     [Fact]
@@ -367,7 +372,7 @@ public sealed class StuckFrameTests : IDisposable
     {
         var u = Make();
         u.FrameSaved(Frame("bad.fits"), null);
-        Stall(p => p.Contains("/bad"));
+        Stall(p => p.Contains("/frames/bad"));
         var next = _now;
         var end = _now + TimeSpan.FromHours(10);
         var saved = 0;
@@ -406,7 +411,7 @@ public sealed class StuckFrameTests : IDisposable
         u.FrameSaved(Frame("bad2.fits"), null);
         u.FrameSaved(Frame("good.fits"), null);
         u.SequenceFinished();
-        Stall(p => p.Contains("/bad"));
+        Stall(p => p.Contains("/frames/bad"));
         await Run(u, TimeSpan.FromHours(3));
         Assert.Contains(_server.Wire, c => c.EndsWith("/end"));
         Assert.Equal(2, u.Waiting);
@@ -420,7 +425,7 @@ public sealed class StuckFrameTests : IDisposable
         u.FrameSaved(Frame("bad1.fits"), null);
         u.FrameSaved(Frame("bad2.fits"), null);
         u.SequenceFinished();
-        Stall(p => p.Contains("/bad"));
+        Stall(p => p.Contains("/frames/bad"));
         await Run(u, Holds.MaxLineHold + TimeSpan.FromHours(2));
         Assert.Contains(_server.Wire, c => c.EndsWith("/end"));
     }

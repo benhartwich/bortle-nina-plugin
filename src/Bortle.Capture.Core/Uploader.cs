@@ -50,8 +50,8 @@ public sealed record UploaderStatus(
 /// Sends the queues to Bortle, one entry after the other, in a background task.
 ///
 /// It never blocks NINA: the event handlers only enqueue. A server or network
-/// failure leaves the entry at the head and waits — 10 s, doubling up to 5 min
-/// — so a night with the server down loses nothing and the frames follow when
+/// failure waits — 10 s, doubling up to 5 min, with another frame after three
+/// failures of the same one — so a night with the server down loses nothing and the frames follow when
 /// it is back. A frame that fails on its own (its folder is not reachable, its
 /// file locked, its upload never done) steps aside and is tried again later,
 /// while the others go on (<see cref="Holds"/>). Its sequence's end does not
@@ -126,6 +126,7 @@ public sealed class Uploader : IDisposable
     private volatile bool _retryAll;
     private string? _aside;
     private string? _heldFor;
+    private int _probes;
     private UploaderStatus _status;
     private (FrameQueue Pending, FrameQueue? Destination)? _view;
     private string? _lastSession;
@@ -713,7 +714,8 @@ public sealed class Uploader : IDisposable
                 Publish(UploaderState.Retrying, message); // two in a row: the line
                 return Backoff();
             default:
-                if (next.Retry) _holds.RetryRefused(entry, message, _clock());
+                _holds.Refused(entry, message, _clock(), next.Retry, next.Others);
+                if (_holds.JustAside) LogAside(entry, message);
                 Publish(UploaderState.Retrying, message);
                 return Backoff();
         }
@@ -738,19 +740,21 @@ public sealed class Uploader : IDisposable
     /// </summary>
     private TimeSpan? StepAside(QueueEntry entry, string? message, TimeSpan? wait)
     {
-        if (_holds.JustAside) // once, not on every further try
-        {
-            _log.Info($"Bortle upload: {Describe(entry)} waits, the others go on: {message}");
-        }
+        if (_holds.JustAside) LogAside(entry, message); // once, not on every further try
         Publish(UploaderState.Retrying, message);
         return wait;
     }
+
+    private void LogAside(QueueEntry entry, string? message) =>
+        _log.Info($"Bortle upload: {Describe(entry)} waits, the others go on: {message}");
 
     /// <summary>
     /// What to do next: an entry, whether it is another try of a frame that
     /// stepped aside, or how long to wait when only such frames are left.
     /// </summary>
-    private readonly record struct Choice(FrameQueue? Queue, QueueEntry? Entry, bool Retry, TimeSpan? Wait);
+    /// <remarks><c>Others</c>: another frame could go in its place (only looked for when it matters).</remarks>
+    private readonly record struct Choice(
+        FrameQueue? Queue, QueueEntry? Entry, bool Retry, TimeSpan? Wait, bool Others = false);
 
     /// <summary>
     /// Entries go in capture order. A frame that stepped aside gets its next
@@ -805,7 +809,12 @@ public sealed class Uploader : IDisposable
             }
             // Frames may pass an entry that cannot be read; a start or an end
             // may not, it could be the start this end belongs to.
-            if (fresh is not null || (entry.Kind != EntryKind.Frame && unreadable is not null)) continue;
+            if (fresh is { } first)
+            {
+                if (entry.Kind == EntryKind.Frame) fresh = first with { Others = true };
+                continue;
+            }
+            if (entry.Kind != EntryKind.Frame && unreadable is not null) continue;
             if (entry.Kind != EntryKind.Frame && orderHeld)
             {
                 waiting ??= new Choice(queue, entry, false, null);
@@ -817,7 +826,15 @@ public sealed class Uploader : IDisposable
             break;
         }
         if (all && unreadable is null) _holds.KeepFolders(folders);
-        if (due is { } d && (fresh is null || _holds.MayRetry(now))) return d.Choice;
+        // Three new frames, then one that stepped aside: the new ones may be the
+        // trouble (all too big for the proxy) and the old ones fine by now.
+        var probe = _holds.LineOpen && fresh is { Entry.Kind: EntryKind.Frame } && _probes < 3;
+        if (due is { } d && (fresh is null || (!probe && _holds.MayRetry(now))))
+        {
+            _probes = 0;
+            return d.Choice;
+        }
+        if (probe) _probes++;
         if (fresh is { } f) return f;
         if (idle is { } i) return i.Choice;
         if (unreadable is not null) throw unreadable;

@@ -7,7 +7,10 @@
   after a few tries; the others go on, and it is tried again later. The status
   line says why. A sequence's end does not wait for such a frame: the server
   takes it late and develops the project again. Server and network failures
-  still stop the whole queue, in order.
+  still stop the whole queue.
+- **Nor does a frame the server always fails on** (#15), for example with a 504
+  from a proxy: after three failures the plugin tries other frames, and only
+  when one of them arrives does the first step aside.
 
 ## 0.1.2.0
 
