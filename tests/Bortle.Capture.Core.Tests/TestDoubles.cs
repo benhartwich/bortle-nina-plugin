@@ -22,6 +22,9 @@ internal sealed class FakeServer : HttpMessageHandler
         }
     }
     public readonly Queue<HttpStatusCode> Script = new();
+
+    /// <summary>Requests that never finish: they end in HttpClient's time limit.</summary>
+    public Func<string, bool> TimesOut = _ => false;
     private readonly Dictionary<string, string> _alias = new();
     private static readonly Regex SequenceId = new("[a-f0-9]{32}");
 
@@ -56,6 +59,7 @@ internal sealed class FakeServer : HttpMessageHandler
             _calls.Add((request.Method.Method, path, request.Headers.Authorization?.ToString(), bytes));
             Alias(path);
         }
+        if (TimesOut(path)) throw new TaskCanceledException("time limit", new TimeoutException());
         var status = Script.Count > 0 ? Script.Dequeue() : HttpStatusCode.OK;
         if (status != HttpStatusCode.OK)
         {

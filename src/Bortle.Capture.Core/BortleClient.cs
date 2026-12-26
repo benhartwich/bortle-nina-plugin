@@ -31,6 +31,12 @@ public enum Outcome
     Ok,
     /// <summary>The network or the server failed; try the same entry again later.</summary>
     Retry,
+    /// <summary>This frame's folder cannot be reached; the others may go first.</summary>
+    FolderGone,
+    /// <summary>This frame's file cannot be read just now (locked, no access); the others may go first.</summary>
+    FileBusy,
+    /// <summary>No answer within the time limit: a slow line, or this frame alone.</summary>
+    TimedOut,
     /// <summary>The server will never take this (not a FITS frame); skip it.</summary>
     Drop,
     /// <summary>Nothing will go through until a person acts (quota full).</summary>
@@ -167,11 +173,21 @@ public sealed class BortleClient
         string sequenceId, string path, string? target, CancellationToken ct)
     {
         FileStream stream;
+        long length;
         try
         {
             stream = new FileStream(
                 path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
                 bufferSize: 1 << 20, useAsync: true);
+            try
+            {
+                length = stream.Length;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
         }
         catch (FileNotFoundException)
         {
@@ -179,28 +195,34 @@ public sealed class BortleClient
         }
         catch (DirectoryNotFoundException e)
         {
-            return new(Outcome.Retry, null, e.Message); // a share that dropped out
+            return new(Outcome.FolderGone, null, e.Message); // a share that dropped out
         }
         catch (UnauthorizedAccessException e)
         {
-            return new(Outcome.Retry, null, e.Message);
+            return new(Outcome.FileBusy, null, e.Message);
         }
         catch (IOException e)
         {
-            return new(Outcome.Retry, null, e.Message); // still being written, or locked
+            return new(Outcome.FileBusy, null, e.Message); // still being written, or locked
         }
         using (stream)
         {
             var name = System.IO.Path.GetFileName(path);
             var query = string.IsNullOrWhiteSpace(target) ? "" : $"?target={Uri.EscapeDataString(target)}";
-            var content = new StreamContent(stream, 1 << 20);
+            var file = new WatchedStream(stream);
+            var content = new StreamContent(file, 1 << 20);
             content.Headers.ContentType = new MediaTypeHeaderValue("application/fits");
-            content.Headers.ContentLength = stream.Length;
-            return await SendAsync<FrameResult>(
+            content.Headers.ContentLength = length;
+            var sent = await SendAsync<FrameResult>(
                 HttpMethod.Put,
                 $"capture/sequences/{Uri.EscapeDataString(sequenceId)}/frames/{Uri.EscapeDataString(name)}{query}",
                 content,
                 ct).ConfigureAwait(false);
+            // The file, not the network, broke the request off (a bad sector,
+            // a locked range, a share that dropped out halfway).
+            return sent.Outcome is (Outcome.Retry or Outcome.TimedOut) && file.Failure is { } failure
+                ? new(Outcome.FileBusy, null, failure.Message)
+                : sent;
         }
     }
 
@@ -243,7 +265,11 @@ public sealed class BortleClient
         {
             throw;
         }
-        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException)
+        catch (OperationCanceledException e)
+        {
+            return new(Outcome.TimedOut, default, e.Message);
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException)
         {
             return new(Outcome.Retry, default, e.Message);
         }
@@ -263,7 +289,9 @@ public sealed class BortleClient
         if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) return Outcome.KeyRejected;
         if (status == HttpStatusCode.RequestEntityTooLarge) return Outcome.Pause; // quota
         if (status == HttpStatusCode.NotFound) return Outcome.Retry;
-        if (status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests) return Outcome.Retry;
+        // nginx gives up on an upload that stalls long before our own limit does
+        if (status == HttpStatusCode.RequestTimeout) return Outcome.TimedOut;
+        if (status == HttpStatusCode.TooManyRequests) return Outcome.Retry;
         if (code is >= 400 and < 500) return Outcome.Drop;
         return Outcome.Retry;
     }

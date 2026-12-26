@@ -68,6 +68,7 @@ public sealed class FrameQueue : IDisposable
     private readonly string _lockFile;
     private readonly object _lock = new();
     private FileStream? _drainLock;
+    private readonly Dictionary<string, QueueEntry> _read = new();
 
     public event Action? Changed;
 
@@ -245,45 +246,65 @@ public sealed class FrameQueue : IDisposable
         return entry;
     }
 
-    /// <summary>
-    /// The oldest entry, or null when there is nothing to send. An entry that
-    /// cannot be READ just now (locked by a scanner or a backup) throws, so
-    /// the caller retries; only an entry whose CONTENT is damaged is set aside.
-    /// </summary>
-    public QueueEntry? Peek()
+    /// <summary>The ids of the waiting entries, in capture order.</summary>
+    public List<string> Ids()
     {
-        string? damaged = null;
-        QueueEntry? found = null;
         lock (_lock)
         {
-            foreach (var file in Files().OrderBy(f => System.IO.Path.GetFileName(f), StringComparer.Ordinal))
+            var ids = Files().Select(f => System.IO.Path.GetFileNameWithoutExtension(f)).ToList();
+            ids.Sort(StringComparer.Ordinal);
+            if (_read.Count > 2 * ids.Count + 100) _read.Clear(); // entries long sent
+            return ids;
+        }
+    }
+
+    /// <summary>
+    /// One entry, or null when it is gone or damaged. An entry that cannot be
+    /// READ just now (locked by a scanner or a backup) throws, so the caller
+    /// retries; only an entry whose CONTENT is damaged is set aside. Entries
+    /// never change once written, so each is read from the disk once.
+    /// </summary>
+    public QueueEntry? Read(string id)
+    {
+        string damaged;
+        lock (_lock)
+        {
+            if (_read.TryGetValue(id, out var known)) return known;
+            var file = FileOf(id);
+            string text;
+            try
             {
-                string text;
-                try
-                {
-                    text = File.ReadAllText(file);
-                }
-                catch (FileNotFoundException)
-                {
-                    continue; // removed meanwhile by its owner
-                }
-                try
-                {
-                    var entry = JsonSerializer.Deserialize<QueueEntry>(text) ?? throw new JsonException("empty entry");
-                    // the file name is the entry's identity, whatever is inside
-                    found = entry with { Id = System.IO.Path.GetFileNameWithoutExtension(file) };
-                    break;
-                }
-                catch (JsonException)
-                {
-                    // A damaged entry would block every frame behind it.
-                    TryMove(file, file + ".bad");
-                    damaged = System.IO.Path.GetFileName(file);
-                }
+                text = File.ReadAllText(file);
+            }
+            catch (FileNotFoundException)
+            {
+                return null; // removed meanwhile by its owner
+            }
+            try
+            {
+                var entry = JsonSerializer.Deserialize<QueueEntry>(text) ?? throw new JsonException("empty entry");
+                // the file name is the entry's identity, whatever is inside
+                return _read[id] = entry with { Id = id };
+            }
+            catch (JsonException)
+            {
+                // A damaged entry would block every frame behind it.
+                TryMove(file, file + ".bad");
+                damaged = System.IO.Path.GetFileName(file);
             }
         }
-        if (damaged is not null) Damaged?.Invoke(damaged);
-        return found;
+        Damaged?.Invoke(damaged);
+        return null;
+    }
+
+    /// <summary>The oldest entry, or null when there is nothing to send.</summary>
+    public QueueEntry? Peek()
+    {
+        foreach (var id in Ids())
+        {
+            if (Read(id) is { } entry) return entry;
+        }
+        return null;
     }
 
     /// <summary>Remove exactly this entry, never another with a similar name.</summary>
@@ -292,6 +313,7 @@ public sealed class FrameQueue : IDisposable
         lock (_lock)
         {
             File.Delete(FileOf(entry.Id));
+            _read.Remove(entry.Id);
         }
         Changed?.Invoke();
     }

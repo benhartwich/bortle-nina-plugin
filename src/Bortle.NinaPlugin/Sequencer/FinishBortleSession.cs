@@ -77,8 +77,8 @@ public sealed class FinishBortleSession : SequenceItem
             if (!reached)
             {
                 Logger.Warning(
-                    $"Bortle: frames still uploading after {UploadTimeoutMinutes} min; "
-                    + "the session end follows them from the queue");
+                    $"Bortle: not everything has arrived (waited at most {UploadTimeoutMinutes} min); "
+                    + "the rest follows from the queue");
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
