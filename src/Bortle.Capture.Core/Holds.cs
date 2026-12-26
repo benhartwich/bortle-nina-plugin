@@ -4,7 +4,8 @@ namespace Bortle.Capture;
 /// The frames that stepped aside, so that one that cannot be sent does not
 /// hold up every other (issue #8). Only for trouble of the frame's own: its
 /// folder is not reachable, its file cannot be read, its upload never
-/// finishes. A server or network failure is everyone's and stops the queue.
+/// finishes, or the server fails on it while it takes others (issue #15). A
+/// server or network failure is everyone's as long as nothing gets through.
 ///
 /// Kept in memory: after a restart every frame simply gets its tries again.
 /// Used by the upload loop only, so it needs no lock.
@@ -47,10 +48,13 @@ internal sealed class Holds
         public TimeSpan Wait;
         /// <summary>How long to wait when nothing else is left to send.</summary>
         public TimeSpan IdleWait;
+        /// <summary>The upload failed (time limit or server), not the file.</summary>
         public bool Stall;
-        /// <summary>Another frame got through since this one timed out.</summary>
+        /// <summary>Another frame got through since this one failed.</summary>
         public bool OthersPassed;
-        /// <summary>Timed out again although others get through: it is this frame, not the line.</summary>
+        /// <summary>How often it failed although others got through.</summary>
+        public int Alone;
+        /// <summary>It is this frame, not the line or the server.</summary>
         public bool Bad;
 
         // From the time that passed, not a fixed end: a clock set back must
@@ -77,6 +81,9 @@ internal sealed class Holds
     private bool _lineOpen;
     private readonly HashSet<string> _owed = new();
 
+    // The frame at the head the server failed on, and how often in a row.
+    private (string? Id, int Times) _refused;
+
     // Retries that failed cost the others time: the next one waits three
     // times as long as the last one took, and, whatever the clock does, never
     // follows another one while something else is waiting.
@@ -84,7 +91,7 @@ internal sealed class Holds
     private DateTimeOffset _retriedAt;
     private TimeSpan _retryPause;
 
-    public bool Any => _frames.Count > 0 || _folders.Count > 0;
+    public bool Any => _frames.Count > 0 || _folders.Count > 0 || _refused.Times >= Tries - 1;
 
     /// <summary>The last failure put its frame (or folder) aside for the first time.</summary>
     public bool JustAside { get; private set; }
@@ -112,7 +119,7 @@ internal sealed class Holds
     }
 
     /// <summary>
-    /// A frame timed out, then another: the line carries nothing. Starts and
+    /// A frame failed, then another: the line or the server is down. Starts and
     /// ends wait until the frames had a try on a line that works again, so
     /// the end of a night does not overtake the night.
     /// </summary>
@@ -143,21 +150,29 @@ internal sealed class Holds
     }
 
     /// <summary>
-    /// The server or the network refused a frame that had stepped aside. Its
-    /// turn is over all the same: it must not be picked first again and keep
-    /// the other frames that stepped aside from ever getting theirs.
+    /// The server or the network failed on this frame. That is everyone's
+    /// trouble, until another frame gets through: after three failures in a
+    /// row the others are tried in its place, one after the other, with the
+    /// queue's usual pauses. When one arrives, the frames that failed get
+    /// another try at once; one that fails again and again while others
+    /// arrive is the trouble itself.
     /// </summary>
-    public void RetryRefused(QueueEntry entry, string? reason, DateTimeOffset now)
+    /// <param name="retry">It had stepped aside before.</param>
+    /// <param name="others">There is another frame to try.</param>
+    public void Refused(QueueEntry entry, string? reason, DateTimeOffset now, bool retry, bool others)
     {
+        JustAside = false;
+        if (entry.Kind != EntryKind.Frame) return;
         _folders.Remove(FolderOf(entry)); // the file could be opened
-        if (!_frames.TryGetValue(entry.Id, out var hold) || !hold.Stall)
+        if (!retry)
         {
-            Failed(_frames, entry.Id, FolderOf(entry), reason, now, 1);
-            return;
+            _refused = (entry.Id, _refused.Id == entry.Id ? _refused.Times + 1 : 1);
+            if (!_lineOpen && (_refused.Times < Tries || !others)) return;
+            _refused = default;
+            _lineSince ??= now;
+            _lineOpen = true;
         }
-        hold.Since = now;
-        // starts and ends may be waiting for this one: soon again
-        if (_owed.Contains(entry.Id)) hold.Wait = hold.IdleWait = Uploader.MaxRetry;
+        SetAside(entry, reason, now, timedOut: false);
     }
 
     /// <summary>The folder answered.</summary>
@@ -204,27 +219,35 @@ internal sealed class Holds
     /// a different frame did so just before, with none getting through in
     /// between: then it is the line, not the frame, and the queue pauses.
     /// </summary>
-    public bool Stalled(QueueEntry entry, string? reason, DateTimeOffset now)
+    public bool Stalled(QueueEntry entry, string? reason, DateTimeOffset now) =>
+        SetAside(entry, reason, now, timedOut: true);
+
+    /// <summary>True when the line, or the server, is the trouble and not this frame.</summary>
+    private bool SetAside(QueueEntry entry, string? reason, DateTimeOffset now, bool timedOut)
     {
         if (!_frames.TryGetValue(entry.Id, out var hold))
         {
             _frames[entry.Id] = hold = new Hold { Folder = FolderOf(entry) };
         }
-        JustAside = !hold.Aside;
+        var (wasAside, wasBad) = (hold.Aside, hold.Bad);
         if (!hold.Stall) hold.Failures = 0; // it was locked before, a different trouble
         hold.Failures++;
         hold.Aside = true;
         hold.Stall = true;
-        hold.Bad |= hold.OthersPassed;
+        if (hold.OthersPassed) hold.Alone++;
+        // a server that comes and goes can fail one frame by chance, once
+        hold.Bad |= hold.Alone >= (timedOut ? 1 : 2);
         hold.OthersPassed = false;
         hold.Reason = reason ?? "";
         hold.Since = now;
-        hold.Wait = Doubled(StallHold, hold.Failures, MaxStallHold);
+        hold.Wait = timedOut || hold.Bad ? Doubled(StallHold, hold.Failures, MaxStallHold) : Uploader.MaxRetry;
         // With nothing else to send, soon again: the line may be back. Not
         // for a frame known to be the trouble; it would take the whole night.
         hold.IdleWait = hold.Bad
             ? Doubled(Uploader.MaxRetry, hold.Failures, MaxStallHold)
             : Doubled(Uploader.FirstRetry, hold.Failures, Uploader.MaxRetry);
+        // an outage sets every frame aside: only the bad ones are worth a line
+        JustAside = timedOut ? !wasAside : hold.Bad && !wasBad;
         Settle(entry.Id);
         if (hold.Bad) return false;
         var line = _lastStalled is not null && _lastStalled != entry.Id;
@@ -244,6 +267,7 @@ internal sealed class Holds
         Forget(entry);
         _folders.Remove(FolderOf(entry));
         _lastStalled = null;
+        _refused = default;
         foreach (var (id, hold) in _frames)
         {
             if (!hold.Stall) continue;
@@ -273,6 +297,7 @@ internal sealed class Holds
         _lastStalled = null;
         _lineSince = null;
         _lineOpen = false;
+        _refused = default;
         _retryPause = TimeSpan.Zero;
         _retriedLast = false;
     }
