@@ -126,6 +126,7 @@ public sealed class Uploader : IDisposable
     private volatile bool _retryAll;
     private string? _aside;
     private string? _heldFor;
+    private int _probes;
     private UploaderStatus _status;
     private (FrameQueue Pending, FrameQueue? Destination)? _view;
     private string? _lastSession;
@@ -825,8 +826,15 @@ public sealed class Uploader : IDisposable
             break;
         }
         if (all && unreadable is null) _holds.KeepFolders(folders);
-        var probe = _holds.LineOpen && fresh is { Entry.Kind: EntryKind.Frame };
-        if (due is { } d && (fresh is null || (!probe && _holds.MayRetry(now)))) return d.Choice;
+        // Three new frames, then one that stepped aside: the new ones may be the
+        // trouble (all too big for the proxy) and the old ones fine by now.
+        var probe = _holds.LineOpen && fresh is { Entry.Kind: EntryKind.Frame } && _probes < 3;
+        if (due is { } d && (fresh is null || (!probe && _holds.MayRetry(now))))
+        {
+            _probes = 0;
+            return d.Choice;
+        }
+        if (probe) _probes++;
         if (fresh is { } f) return f;
         if (idle is { } i) return i.Choice;
         if (unreadable is not null) throw unreadable;

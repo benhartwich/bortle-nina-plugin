@@ -291,6 +291,25 @@ public sealed class StuckFrameNightsTests : IDisposable
         Assert.True(slowest < TimeSpan.FromHours(2), $"slowest frame {slowest}");
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge)]
+    public async Task New_frames_that_all_fail_do_not_hold_back_the_good_ones_of_an_outage(HttpStatusCode answer)
+    {
+        var u = Make();
+        for (var i = 0; i < 10; i++) u.FrameSaved(Frame($"old{i}.fits"), null);
+        _server.Answer = _ => HttpStatusCode.ServiceUnavailable;
+        await Run(u, TimeSpan.FromHours(2));
+        // the server is back, but every new frame is too much for the proxy
+        _server.Answer = p => p.Contains("/frames/new") ? answer : HttpStatusCode.OK;
+        for (var i = 0; i < 160; i++)
+        {
+            u.FrameSaved(Frame($"new{i}.fits"), null);
+            await Run(u, TimeSpan.FromMinutes(3));
+        }
+        Assert.Equal(10, _server.Stored("/frames/old"));
+    }
+
     [Fact]
     public async Task An_end_does_not_wait_for_timed_out_frames_whose_share_is_gone()
     {
