@@ -181,6 +181,21 @@ public sealed class StuckFrameNightsTests : IDisposable
     }
 
     [Fact]
+    public async Task An_upload_the_proxy_gives_up_on_lets_the_others_pass()
+    {
+        var u = Make();
+        u.SequenceStarted(null);
+        u.FrameSaved(Frame("bad.fits"), null);
+        for (var i = 0; i < 5; i++) u.FrameSaved(Frame($"good{i}.fits"), null);
+        u.SequenceFinished();
+        _server.Answer = p => p.Contains("bad") ? HttpStatusCode.RequestTimeout : HttpStatusCode.OK;
+        await Run(u, TimeSpan.FromMinutes(5));
+        Assert.Equal(5, _server.Stored("/good"));
+        Assert.Equal(1, _server.Stored("/end"));
+        Assert.Equal(1, u.Waiting);
+    }
+
+    [Fact]
     public async Task An_end_does_not_wait_for_timed_out_frames_whose_share_is_gone()
     {
         var u = Make();

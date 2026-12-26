@@ -220,7 +220,7 @@ public sealed class BortleClient
                 ct).ConfigureAwait(false);
             // The file, not the network, broke the request off (a bad sector,
             // a locked range, a share that dropped out halfway).
-            return sent.Outcome == Outcome.Retry && file.Failure is { } failure
+            return sent.Outcome is (Outcome.Retry or Outcome.TimedOut) && file.Failure is { } failure
                 ? new(Outcome.FileBusy, null, failure.Message)
                 : sent;
         }
@@ -289,7 +289,9 @@ public sealed class BortleClient
         if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) return Outcome.KeyRejected;
         if (status == HttpStatusCode.RequestEntityTooLarge) return Outcome.Pause; // quota
         if (status == HttpStatusCode.NotFound) return Outcome.Retry;
-        if (status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests) return Outcome.Retry;
+        // nginx gives up on an upload that stalls long before our own limit does
+        if (status == HttpStatusCode.RequestTimeout) return Outcome.TimedOut;
+        if (status == HttpStatusCode.TooManyRequests) return Outcome.Retry;
         if (code is >= 400 and < 500) return Outcome.Drop;
         return Outcome.Retry;
     }
