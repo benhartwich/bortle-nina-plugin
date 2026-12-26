@@ -17,9 +17,10 @@ internal sealed class Holds
     /// <summary>
     /// Looks at an unreachable folder before its old frames are given up: the
     /// age of a frame alone says nothing when the PC was off for a week and
-    /// the NAS is still starting. Counted, so a jumping clock changes nothing.
+    /// the NAS is still off. At one look every 5 min about a day in one run;
+    /// counted, so a jumping clock changes nothing.
     /// </summary>
-    internal const int GiveUpTries = 12;
+    internal const int GiveUpTries = 288;
 
     /// <summary>
     /// How long a frame whose upload ran into the time limit lets the others
@@ -100,7 +101,12 @@ internal sealed class Holds
         {
             if (hold is not { Aside: true }) continue;
             var next = new Held(hold.Reason, hold.Since, hold.Left(now, false), hold.Left(now, true));
-            if (held is null || next.Left > held.Left) held = next;
+            // The longer of each: a frame may go again soon while its folder
+            // may not, and the other way round.
+            held = held is null ? next : (next.Left > held.Left ? next : held) with
+            {
+                IdleLeft = next.IdleLeft > held.IdleLeft ? next.IdleLeft : held.IdleLeft,
+            };
         }
         return held;
     }
@@ -112,7 +118,10 @@ internal sealed class Holds
     /// </summary>
     public bool LineHoldsOrder(DateTimeOffset now) =>
         _lineSince is { } since && now >= since && now - since < MaxLineHold
-        && (_owed.Count > 0 || (_lineOpen && _frames.Values.Any(h => h.Stall && !h.Bad)));
+        && _frames.Any(f => f.Value is { Stall: true, Bad: false }
+            && (_lineOpen || _owed.Contains(f.Key))
+            // not for a frame whose share is gone as well: that is its own trouble
+            && !(_folders.TryGetValue(f.Value.Folder, out var folder) && folder.Aside));
 
     /// <summary>Whether a frame that stepped aside may be tried although others are waiting.</summary>
     public bool MayRetry(DateTimeOffset now)
@@ -131,6 +140,33 @@ internal sealed class Holds
         _retriedLast = true;
         _retriedAt = now;
         _retryPause = took > TimeSpan.Zero ? took * 3 : TimeSpan.Zero;
+    }
+
+    /// <summary>
+    /// The server or the network refused a frame that had stepped aside. Its
+    /// turn is over all the same: it must not be picked first again and keep
+    /// the other frames that stepped aside from ever getting theirs.
+    /// </summary>
+    public void RetryRefused(QueueEntry entry, string? reason, DateTimeOffset now)
+    {
+        _folders.Remove(FolderOf(entry)); // the file could be opened
+        if (!_frames.TryGetValue(entry.Id, out var hold) || !hold.Stall)
+        {
+            Failed(_frames, entry.Id, FolderOf(entry), reason, now, 1);
+            return;
+        }
+        hold.Since = now;
+        // starts and ends may be waiting for this one: soon again
+        if (_owed.Contains(entry.Id)) hold.Wait = hold.IdleWait = Uploader.MaxRetry;
+    }
+
+    /// <summary>The folder answered.</summary>
+    public void FolderAnswered(QueueEntry entry) => _folders.Remove(FolderOf(entry));
+
+    /// <summary>Only these folders still have frames waiting.</summary>
+    public void KeepFolders(HashSet<string> waiting)
+    {
+        foreach (var folder in _folders.Keys.Where(f => !waiting.Contains(f)).ToList()) _folders.Remove(folder);
     }
 
     /// <summary>
@@ -265,5 +301,5 @@ internal sealed class Holds
     private static TimeSpan Doubled(TimeSpan first, int times, TimeSpan max) =>
         TimeSpan.FromTicks(Math.Min(first.Ticks << Math.Min(times - 1, 16), max.Ticks));
 
-    private static string FolderOf(QueueEntry entry) => System.IO.Path.GetDirectoryName(entry.Path) ?? "";
+    internal static string FolderOf(QueueEntry entry) => System.IO.Path.GetDirectoryName(entry.Path) ?? "";
 }

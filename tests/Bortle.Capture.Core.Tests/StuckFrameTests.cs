@@ -56,7 +56,7 @@ public sealed class StuckFrameTests : IDisposable
     private async Task<int> Run(Uploader u, TimeSpan time)
     {
         var until = _now + time;
-        for (var steps = 1; steps < 2000; steps++)
+        for (var steps = 1; steps < 6000; steps++)
         {
             var wait = await u.StepAsync(CancellationToken.None);
             if (_now > until) return steps; // the steps themselves took the time
@@ -132,7 +132,9 @@ public sealed class StuckFrameTests : IDisposable
         await Run(u, TimeSpan.FromHours(1));
         Assert.Equal(2, u.Waiting);
         _now += Uploader.UnreachableGiveUp;
-        await Run(u, TimeSpan.FromMinutes(10));
+        await Run(u, TimeSpan.FromHours(12));
+        Assert.Equal(2, u.Waiting);
+        await Run(u, TimeSpan.FromHours(15));
         Assert.Equal(0, u.Waiting);
         Assert.Empty(_server.Calls);
     }
@@ -432,7 +434,7 @@ public sealed class StuckFrameTests : IDisposable
         _now += TimeSpan.FromDays(8); // the PC was off, and the NAS starts slower than N.I.N.A.
         Offline("nas");
         var again = Make();
-        await Run(again, TimeSpan.FromMinutes(20));
+        await Run(again, TimeSpan.FromHours(10));
         Assert.Equal(1, again.Waiting);
         Online("nas");
         await Run(again, TimeSpan.FromMinutes(10));

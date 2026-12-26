@@ -50,8 +50,8 @@ N.I.N.A.
      N.I.N.A. and the PC restarting.
    - **One frame that cannot be sent** (its folder is unreachable, the file is
      locked): after three tries it steps aside and the others go on. It is
-     tried again every few minutes; a folder unreachable for 7 days is given
-     up. An upload that hits the 15 min limit steps aside at once; if the next
+     tried again every few minutes. A frame older than 7 days is given up only
+     after its folder stayed unreachable for about a day of one N.I.N.A. run. An upload that hits the 15 min limit steps aside at once; if the next
      one does too, it is the line: the queue pauses between tries, and starts
      and ends wait for the frames, at most 6 h. Further tries never take more
      than about a quarter of the time while new frames are waiting.

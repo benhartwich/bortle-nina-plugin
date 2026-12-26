@@ -87,6 +87,7 @@ public sealed class Uploader : IDisposable
 
     internal static readonly TimeSpan FirstRetry = TimeSpan.FromSeconds(10);
     internal static readonly TimeSpan MaxRetry = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan IdlePoll = TimeSpan.FromMinutes(1);
     internal static readonly TimeSpan PauseFor = TimeSpan.FromMinutes(5);
     internal static readonly TimeSpan KeyPause = TimeSpan.FromSeconds(30);
 
@@ -321,7 +322,6 @@ public sealed class Uploader : IDisposable
     /// </summary>
     private void StartLate(string session)
     {
-        string name;
         lock (_sequences)
         {
             // not once it ended: a start after its end would open a night
@@ -329,9 +329,9 @@ public sealed class Uploader : IDisposable
             var (id, _, end, queue) = _history[^1];
             if (id != session || end is not null) return;
             _unstarted = null;
-            name = queue;
+            // under the lock: the end, queued from another thread, comes after
+            _store.ByName(queue).Enqueue(EntryKind.SessionStart, _clock(), session);
         }
-        _store.ByName(name).Enqueue(EntryKind.SessionStart, _clock(), session);
     }
 
     /// <summary>
@@ -656,12 +656,14 @@ public sealed class Uploader : IDisposable
         {
             // only frames that stepped aside are left, and what waits for them
             Publish(UploaderState.Retrying, null);
-            return left > TimeSpan.Zero ? left : FirstRetry;
+            // no longer than when idle: another N.I.N.A. may queue something, and
+            // its wake does not reach this process
+            return left <= TimeSpan.Zero ? FirstRetry : left < IdlePoll ? left : IdlePoll;
         }
         if (next is not { Queue: { } queue, Entry: { } entry })
         {
             Publish(UploaderState.Idle, null);
-            return TimeSpan.FromMinutes(1);
+            return IdlePoll;
         }
         Publish(UploaderState.Sending, Describe(entry));
         if (!next.Retry) _holds.TurnTaken();
@@ -711,6 +713,7 @@ public sealed class Uploader : IDisposable
                 Publish(UploaderState.Retrying, message); // two in a row: the line
                 return Backoff();
             default:
+                if (next.Retry) _holds.RetryRefused(entry, message, _clock());
                 Publish(UploaderState.Retrying, message);
                 return Backoff();
         }
@@ -769,6 +772,8 @@ public sealed class Uploader : IDisposable
         (Choice Choice, DateTimeOffset Since)? due = null, idle = null;
         TimeSpan? wait = null;
         Exception? unreadable = null;
+        var folders = new HashSet<string>();
+        var all = true;
         foreach (var (id, queue) in ids)
         {
             QueueEntry? entry;
@@ -782,6 +787,7 @@ public sealed class Uploader : IDisposable
                 continue;
             }
             if (entry is null) continue;
+            if (entry.Kind == EntryKind.Frame) folders.Add(Holds.FolderOf(entry));
             if (_holds.Holding(entry, now) is { } held)
             {
                 _aside ??= held.Reason;
@@ -806,8 +812,11 @@ public sealed class Uploader : IDisposable
                 continue;
             }
             fresh = new Choice(queue, entry, false, null);
-            if (!_holds.Any) break;
+            if (_holds.Any) continue;
+            all = false; // nothing is aside, no need to look further
+            break;
         }
+        if (all && unreadable is null) _holds.KeepFolders(folders);
         if (due is { } d && (fresh is null || _holds.MayRetry(now))) return d.Choice;
         if (fresh is { } f) return f;
         if (idle is { } i) return i.Choice;
@@ -856,7 +865,7 @@ public sealed class Uploader : IDisposable
                         // unless the share came back between the two looks
                         return File.Exists(entry.Path)
                             ? (Outcome.FileBusy, "the file was not reachable for a moment")
-                            : (Outcome.Drop, "the file is gone");
+                            : Gone(entry);
                     }
                     if (_clock() - entry.Created > UnreachableGiveUp && _holds.FolderGivenUp(entry))
                     {
@@ -885,6 +894,12 @@ public sealed class Uploader : IDisposable
             default:
                 return (Outcome.Drop, $"unknown entry {entry.Kind}");
         }
+    }
+
+    private (Outcome, string?) Gone(QueueEntry entry)
+    {
+        _holds.FolderAnswered(entry);
+        return (Outcome.Drop, "the file is gone");
     }
 
     private void OnDamaged(string file) =>
